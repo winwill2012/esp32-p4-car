@@ -16,9 +16,10 @@ import java.util.function.IntConsumer;
 
 final class JoystickView extends View {
     private static final int HEARTBEAT_MS = 75;
-    private static final float DEAD_ZONE = .06f;
+    private static final float DEAD_ZONE = .045f;
+    private static final float TRACK_ASPECT = 1.65f;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF arcBounds = new RectF();
+    private final RectF trackBounds = new RectF();
     private final Path chevron = new Path();
     private final boolean vertical;
     private final int accent;
@@ -28,7 +29,8 @@ final class JoystickView extends View {
     private float displacement;
     private int position;
     private boolean translucent;
-    private RadialGradient thumbShade;
+    private float axisRadius, crossRadius, knobRadius, travel;
+    private RadialGradient thumbShade, idleThumbShade, disabledThumbShade;
     private ValueAnimator recenter;
     private float releaseGlow;
 
@@ -48,135 +50,113 @@ final class JoystickView extends View {
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
-        float radius = Math.min(width, height) / 2f;
-        thumbShade = radius > 0 ? new RadialGradient(-radius * .075f, -radius * .08f, radius * .51f,
-                new int[] {tint(155), 0xb5224447, 0xdb0c1c23}, null, Shader.TileMode.CLAMP) : null;
+        float axis = vertical ? height : width;
+        float cross = vertical ? width : height;
+        axisRadius = Math.max(0, Math.min(axis / 2f - 2f, (cross / 2f - 2f) * TRACK_ASPECT));
+        crossRadius = axisRadius / TRACK_ASPECT;
+        knobRadius = crossRadius * .41f;
+        travel = axisRadius - knobRadius - crossRadius * .10f;
+        if (knobRadius > 0) {
+            thumbShade = new RadialGradient(-knobRadius * .25f, -knobRadius * .28f, knobRadius * 1.6f,
+                    new int[] {tint(155), 0xb5224447, 0xdb0c1c23}, null, Shader.TileMode.CLAMP);
+            idleThumbShade = new RadialGradient(-knobRadius * .30f, -knobRadius * .37f, knobRadius * 1.4f,
+                    0xffa9dfca, 0xff4e8672, Shader.TileMode.CLAMP);
+            disabledThumbShade = new RadialGradient(-knobRadius * .30f, -knobRadius * .37f, knobRadius * 1.4f,
+                    0xfff1f5f3, 0xffc4d4ce, Shader.TileMode.CLAMP);
+        }
+        if (pointer != MotionEvent.INVALID_POINTER_ID) release();
         if (recenter != null) recenter.cancel();
         displacement = 0;
         releaseGlow = 0;
     }
 
     @Override protected void onDraw(Canvas canvas) {
-        float x = getWidth() / 2f;
-        float y = getHeight() / 2f;
-        float radius = Math.min(x, y) - 2f;
-        if (radius <= 0) return;
-        if (translucent) {
-            canvas.save();
-            canvas.translate(x, y);
-            if (vertical) canvas.rotate(-90f);
-            drawFullscreen(canvas, radius);
-            canvas.restore();
-            return;
-        }
-        int fill = 0xff23443e;
-        int border = 0xff5a7d72;
-        if (!isEnabled()) { fill = 0xffe7eeeb; border = 0xffafc0bb; }
-        circle(canvas, x, y, radius, fill);
-        circle(canvas, x, y, radius * .78f, isEnabled() ? 0xff19352f : 0xffdfe9e4);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(Math.max(1f, radius * .028f));
-        paint.setColor(border);
-        canvas.drawCircle(x, y, radius * .97f, paint);
-        canvas.drawCircle(x, y, radius * .69f, paint);
-        if (vertical) canvas.drawLine(x, y - radius * .66f, x, y + radius * .66f, paint);
-        else canvas.drawLine(x - radius * .66f, y, x + radius * .66f, y, paint);
-        paint.setStyle(Paint.Style.FILL);
-        float travel = displacement * radius * .57f;
-        float knobX = x + (vertical ? 0 : travel);
-        float knobY = y + (vertical ? -travel : 0);
-        float knob = radius * .34f;
-        int highlight = isEnabled() ? 0xffa9dfca : 0xfff1f5f3;
-        int shade = isEnabled() ? 0xff4e8672 : 0xffc4d4ce;
-        paint.setShader(new RadialGradient(knobX - knob * .30f, knobY - knob * .37f,
-                knob * 1.4f, highlight, shade, Shader.TileMode.CLAMP));
-        canvas.drawCircle(knobX, knobY, knob, paint);
-        paint.setShader(null);
-    }
-
-    private void drawFullscreen(Canvas canvas, float radius) {
-        float strength = Math.abs(displacement);
-        float glow = isPressed() ? .4f + strength * .6f : releaseGlow;
-        float thumb = displacement * radius * .49f;
-        float ring = radius * .88f;
-        boolean enabled = isEnabled();
-        int idleAlpha = enabled ? 102 : 52;
-        paint.setStyle(Paint.Style.FILL);
-        circle(canvas, 0, 0, radius * .95f, 0x31101c23);
-        circle(canvas, 0, 0, radius * .61f, 0x26101c23);
-
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeCap(Paint.Cap.ROUND);
-        arcBounds.set(-ring, -ring, ring, ring);
-        paint.setStrokeWidth(radius * .047f);
-        paint.setColor(0x72111c22);
-        canvas.drawArc(arcBounds, 35f, 110f, false, paint);
-        canvas.drawArc(arcBounds, 215f, 110f, false, paint);
-        paint.setStrokeWidth(radius * .014f);
-        paint.setColor(tint(idleAlpha));
-        canvas.drawArc(arcBounds, 35f, 110f, false, paint);
-        canvas.drawArc(arcBounds, 215f, 110f, false, paint);
-
-        for (int step = -2; step <= 2; step++) {
-            float angle = step * 14f;
-            for (int side = 0; side < 2; side++) {
-                boolean lit = strength > .06f && (displacement > 0f) == (side == 0)
-                        && strength >= Math.abs(step) * .28f;
-                paint.setStrokeWidth(radius * (lit ? .052f : .024f));
-                paint.setColor(tint(lit ? (int) (110 + 115 * glow) : idleAlpha));
-                canvas.drawArc(arcBounds, angle + side * 180f - 3f, 6f, false, paint);
-            }
-        }
-
-        float rail = radius * .64f;
-        paint.setStrokeWidth(radius * .023f);
-        paint.setColor(0x835b7477);
-        canvas.drawLine(-rail, 0, rail, 0, paint);
-        paint.setColor(tint((int) (65 + 153 * glow)));
-        paint.setStrokeWidth(radius * .041f);
-        canvas.drawLine(0, 0, thumb, 0, paint);
-        for (int side = -1; side <= 1; side += 2) {
-            float tip = rail * side;
-            float back = (rail - radius * .075f) * side;
-            chevron.rewind();
-            chevron.moveTo(back, -radius * .064f);
-            chevron.lineTo(tip, 0);
-            chevron.lineTo(back, radius * .064f);
-            paint.setColor(tint(displacement * side > .06f ? (int) (120 + 100 * glow) : idleAlpha));
-            canvas.drawPath(chevron, paint);
-        }
-
+        if (travel <= 0) return;
         canvas.save();
+        canvas.translate(getWidth() / 2f, getHeight() / 2f);
+        if (vertical) canvas.rotate(-90f);
+        float thumb = displacement * travel;
+        float glow = isPressed() ? .4f + Math.abs(displacement) * .6f : releaseGlow;
+        drawTrack(canvas, thumb, glow);
         canvas.translate(thumb, 0);
-        paint.setStyle(Paint.Style.FILL);
-        float knob = radius * .285f;
-        if (glow > 0) circle(canvas, 0, 0, knob + radius * .078f, tint((int) (54 * glow)));
-        paint.setShader(thumbShade);
-        paint.setColor(0xffffffff);
-        paint.setAlpha(enabled ? (int) (172 + 83 * glow) : 95);
-        canvas.drawCircle(0, 0, knob, paint);
-        paint.setShader(null);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setColor(tint(enabled ? (int) (119 + 124 * glow) : 62));
-        paint.setStrokeWidth(radius * .026f);
-        canvas.drawCircle(0, 0, knob, paint);
-        paint.setStrokeWidth(radius * .018f);
-        paint.setColor(tint((int) (idleAlpha + 88 * glow)));
-        for (int step = -1; step <= 1; step++) {
-            float offset = step * radius * .071f;
-            canvas.drawLine(-radius * .085f, offset, radius * .085f, offset, paint);
-        }
-        paint.setStrokeCap(Paint.Cap.BUTT);
-        paint.setStyle(Paint.Style.FILL);
+        drawThumb(canvas, glow);
         canvas.restore();
     }
 
-    private int tint(int alpha) { return (alpha << 24) | (accent & 0xffffff); }
+    private void drawTrack(Canvas canvas, float thumb, float glow) {
+        boolean enabled = isEnabled();
+        float radius = crossRadius;
+        float halfHeight = radius * .62f;
+        float corner = radius * .29f;
+        trackBounds.set(-axisRadius, -halfHeight, axisRadius, halfHeight);
 
-    private void circle(Canvas canvas, float x, float y, float radius, int color) {
-        paint.setColor(color);
-        canvas.drawCircle(x, y, radius, paint);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(translucent ? 0x41101c23 : enabled ? 0xff19352f : 0xffdfe9e4);
+        canvas.drawRoundRect(trackBounds, corner, corner, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(Math.max(1f, radius * .032f));
+        paint.setColor(translucent ? tint(enabled ? 105 : 50) : enabled ? 0xff527269 : 0xffadbfba);
+        canvas.drawRoundRect(trackBounds, corner, corner, paint);
+
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeWidth(radius * .095f);
+        paint.setColor(translucent ? 0x904e6c71 : enabled ? 0xff567971 : 0xffa9bdb7);
+        canvas.drawLine(-travel, 0, travel, 0, paint);
+
+        paint.setStrokeWidth(radius * .031f);
+        paint.setColor(translucent ? tint(enabled ? 116 : 52) : enabled ? 0xff8bb0a7 : 0xff8fa8a0);
+        for (int step = -2; step <= 2; step++) {
+            float marker = travel * step / 3f;
+            float markerHalfHeight = radius * (step == 0 ? .27f : .16f);
+            canvas.drawLine(marker, -markerHalfHeight, marker, markerHalfHeight, paint);
+        }
+
+        if (glow > 0f && enabled) {
+            paint.setColor(tint(translucent ? (int) (75 + 155 * glow) : 228));
+            paint.setStrokeWidth(radius * .10f);
+            canvas.drawLine(0, 0, thumb, 0, paint);
+        }
+        for (int side = -1; side <= 1; side += 2) {
+            float tip = (axisRadius - radius * .17f) * side;
+            float back = tip - radius * .14f * side;
+            chevron.rewind();
+            chevron.moveTo(back, -radius * .108f);
+            chevron.lineTo(tip, 0);
+            chevron.lineTo(back, radius * .108f);
+            paint.setStrokeWidth(radius * .048f);
+            paint.setColor(tint(enabled && displacement * side > DEAD_ZONE ? 235 : enabled ? 149 : 70));
+            canvas.drawPath(chevron, paint);
+        }
+        paint.setStrokeCap(Paint.Cap.BUTT);
     }
+
+    private void drawThumb(Canvas canvas, float glow) {
+        boolean enabled = isEnabled();
+        paint.setStyle(Paint.Style.FILL);
+        if (glow > 0f && enabled) {
+            paint.setColor(tint((int) (58 * glow)));
+            canvas.drawCircle(0, 0, knobRadius + crossRadius * .095f, paint);
+        }
+
+        paint.setColor(0xffffffff);
+        paint.setShader(translucent ? thumbShade : enabled ? idleThumbShade : disabledThumbShade);
+        if (translucent) paint.setAlpha(enabled ? (int) (180 + 75 * glow) : 95);
+        canvas.drawCircle(0, 0, knobRadius, paint);
+        paint.setShader(null);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(Math.max(1f, crossRadius * .034f));
+        paint.setColor(translucent ? tint(enabled ? (int) (129 + 110 * glow) : 62)
+                : enabled ? 0xffa9d8cb : 0xffb5c7c0);
+        canvas.drawCircle(0, 0, knobRadius, paint);
+
+        paint.setStrokeWidth(Math.max(1f, crossRadius * .027f));
+        for (int step = -1; step <= 1; step++) {
+            float offset = step * knobRadius * .27f;
+            canvas.drawLine(offset, -knobRadius * .32f, offset, knobRadius * .32f, paint);
+        }
+    }
+
+    private int tint(int alpha) { return (alpha << 24) | (accent & 0xffffff); }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (!isEnabled()) return false;
@@ -211,7 +191,7 @@ final class JoystickView extends View {
 
     private void update(MotionEvent event, int index) {
         float delta = vertical ? getHeight() / 2f - event.getY(index) : event.getX(index) - getWidth() / 2f;
-        float scale = Math.max(1, Math.min(getHeight(), getWidth()) * .31f);
+        float scale = Math.max(1f, travel);
         displacement = Math.max(-1f, Math.min(1f, delta / scale));
         float magnitude = Math.abs(displacement);
         int next = magnitude <= DEAD_ZONE ? 0 : Math.round(Math.copySign(

@@ -5,7 +5,7 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
 endif()
 
 idf_component_register(
-    SRCS "main.c" "audio.c" "camera.c" "rtc.c" "steering.c" "lights.c"
+    SRCS "main.c" "audio.c" "camera.c" "rtc.c" "steering.c" "motor.c" "lights.c"
          ${opus_main_sources} ${opus_celt_sources} ${opus_silk_sources} ${opus_fixed_sources}
     INCLUDE_DIRS "."
     PRIV_INCLUDE_DIRS ${opus_include_dirs}

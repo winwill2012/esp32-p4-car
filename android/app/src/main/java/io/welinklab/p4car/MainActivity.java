@@ -114,7 +114,7 @@ public final class MainActivity extends Activity {
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.ic_app);
         toolbar.addView(logo, new LinearLayout.LayoutParams(dp(31), dp(31)));
-        title = label("4G 遥控车", 20, INK, true);
+        title = label(getString(R.string.app_name), 20, INK, true);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, WRAP, 1);
@@ -306,7 +306,7 @@ public final class MainActivity extends Activity {
         serverField.clearFocus();
         settings.setVisibility(View.GONE);
         drive.setVisibility(View.VISIBLE);
-        title.setText(profile.carName.isEmpty() ? "4G 遥控车" : profile.carName);
+        title.setText(profile.carName.isEmpty() ? getString(R.string.app_name) : profile.carName);
         carSwitch.setVisibility(View.VISIBLE);
         updateTabs();
         drive.setCommunicationEnded(communicationEnded);
@@ -315,6 +315,7 @@ public final class MainActivity extends Activity {
             rtc = new RtcClient(this, drive.video(), new RtcClient.Listener() {
                 @Override public void connection(String message, RtcClient.Connection state) { drive.connection(message, state); }
                 @Override public void steering(boolean enabled) { drive.steering(enabled); }
+                @Override public void motor(boolean enabled) { drive.motor(enabled); }
                 @Override public void lights(boolean ready, boolean headlight, boolean pending) {
                     drive.lights(ready, headlight, pending);
                 }

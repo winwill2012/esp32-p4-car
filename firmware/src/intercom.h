@@ -32,13 +32,16 @@ uint32_t camera_height(void);
 esp_err_t steering_setup(void);
 void steering_set(int position, uint32_t valid_ms);
 
+esp_err_t motor_setup(void);
+void motor_set(int position, uint32_t valid_ms);
+
 esp_err_t lights_setup(void);
 void lights_turn(int position, uint32_t valid_ms);
 void lights_reverse(bool on, uint32_t valid_ms);
 void lights_headlight(bool on);
 void lights_reset(void);
 
-esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio, bool steering, bool lights);
+esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio, bool steering, bool motor, bool lights);
 bool rtc_video_ready(void);
 void rtc_publish_audio(const uint8_t *data, size_t size, uint32_t pts);
 void rtc_publish_video(const uint8_t *data, size_t size, uint32_t pts);

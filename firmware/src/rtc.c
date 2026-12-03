@@ -11,6 +11,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_peer.h"
 #include "esp_peer_default.h"
 #include "esp_websocket_client.h"
@@ -19,7 +20,10 @@
 #define SIGNAL_CAPACITY 16384
 #define SESSION_ID_SIZE 36
 #define DRIVE_WATCHDOG_MS 450
+#define MOTOR_MAX_COMMAND_AGE_MS 750
 #define DRIVE_CLOCK_TOLERANCE_MS 250
+
+typedef enum { CONTROL_STEERING, CONTROL_MOTOR, CONTROL_REVERSE_LIGHT } drive_control_t;
 
 typedef struct {
     char *data;
@@ -47,7 +51,7 @@ static char signal_buffer[SIGNAL_CAPACITY + 1];
 static char session[SESSION_ID_SIZE + 1];
 static char turn_url[128], turn_user[96], turn_key[96];
 static esp_peer_ice_server_cfg_t ice_server;
-static bool supports_audio, supports_video, supports_steering, supports_lights;
+static bool supports_audio, supports_video, supports_steering, supports_motor, supports_lights;
 static atomic_uint signaling_epoch, media_generation;
 static atomic_bool media_active, peer_failed;
 
@@ -59,6 +63,7 @@ static void set_media(bool active)
         if (supports_audio) audio_enable(active);
         if (supports_video) camera_enable(active);
         if (!active && supports_steering) steering_set(0, 0);
+        if (!active && supports_motor) motor_set(0, 0);
         if (!active && supports_lights) lights_reset();
         if (active) atomic_store(&media_active, true);
     }
@@ -126,6 +131,7 @@ static int peer_state(esp_peer_state_t state, void *ctx)
     if (state == ESP_PEER_STATE_CONNECTED) {
         set_media(true);
         if (supports_steering || supports_lights) send_signal("steering-ready", NULL, 0);
+        if (supports_motor) send_signal("motor-ready", NULL, 0);
         if (supports_lights) send_signal("lights-ready", NULL, 0);
     } else if (state == ESP_PEER_STATE_VIDEO_PLI_RECEIVED && supports_video) {
         camera_request_keyframe();
@@ -180,25 +186,41 @@ static int open_peer(void)
     return result == ESP_PEER_ERR_NONE ? esp_peer_new_connection(peer) : result;
 }
 
-static void receive_drive(const char *payload, bool steering)
+static void receive_drive(const char *payload, drive_control_t control)
 {
     int position, end = 0;
     long long sent_ms;
     if (sscanf(payload, "%d %lld%n", &position, &sent_ms, &end) != 2 ||
-        payload[end] || position < -100 || position > 100) return;
+        payload[end] || position < -100 || position > 100) {
+        if (control == CONTROL_MOTOR) ESP_LOGW(TAG, "Invalid motor command");
+        return;
+    }
     uint32_t remaining_ms = 0;
     if (position != 0) {
         struct timeval now;
         gettimeofday(&now, NULL);
         int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_usec / 1000;
-        if (sent_ms < now_ms - DRIVE_WATCHDOG_MS || sent_ms > now_ms + DRIVE_CLOCK_TOLERANCE_MS) return;
-        remaining_ms = sent_ms > now_ms ? DRIVE_WATCHDOG_MS : DRIVE_WATCHDOG_MS - (now_ms - sent_ms);
+        const int64_t age_ms = now_ms - sent_ms;
+        const int max_age_ms = control == CONTROL_MOTOR ? MOTOR_MAX_COMMAND_AGE_MS : DRIVE_WATCHDOG_MS;
+        if (age_ms >= max_age_ms || age_ms < -DRIVE_CLOCK_TOLERANCE_MS) {
+            static int64_t last_warning_us;
+            const int64_t now_us = esp_timer_get_time();
+            if (control == CONTROL_MOTOR && now_us - last_warning_us >= 1000000) {
+                ESP_LOGW(TAG, "Motor command outside time window: age=%lld ms", (long long)age_ms);
+                last_warning_us = now_us;
+            }
+            return;
+        }
+        // Allow for cellular delivery latency without extending the local stop deadline.
+        const int64_t valid_ms = max_age_ms - (age_ms > 0 ? age_ms : 0);
+        remaining_ms = valid_ms < DRIVE_WATCHDOG_MS ? valid_ms : DRIVE_WATCHDOG_MS;
     }
-    if (steering) {
+    if (control == CONTROL_STEERING) {
         if (supports_steering) steering_set(position, remaining_ms);
         if (supports_lights) lights_turn(position, remaining_ms);
-    } else if (supports_lights) {
-        lights_reverse(position < 0, remaining_ms);
+    } else {
+        if (control == CONTROL_MOTOR) motor_set(position, remaining_ms);
+        if (supports_lights) lights_reverse(position < 0, remaining_ms);
     }
 }
 
@@ -239,9 +261,11 @@ static void process_signal(char *text)
             if (result != ESP_PEER_ERR_NONE) atomic_store(&peer_failed, true);
         } else if (next && atomic_load(&media_active)) {
             if (strncmp(heading, "steer ", 6) == 0) {
-                receive_drive(next, true);
+                receive_drive(next, CONTROL_STEERING);
+            } else if (strncmp(heading, "drive ", 6) == 0 && supports_motor) {
+                receive_drive(next, CONTROL_MOTOR);
             } else if (strncmp(heading, "throttle ", 9) == 0 && supports_lights) {
-                receive_drive(next, false);
+                receive_drive(next, CONTROL_REVERSE_LIGHT);
             } else if (strncmp(heading, "headlight ", 10) == 0 && supports_lights &&
                        (strcmp(next, "0") == 0 || strcmp(next, "1") == 0)) {
                 lights_headlight(next[0] == '1');
@@ -331,11 +355,12 @@ static void signaling_event(void *arg, esp_event_base_t base, int32_t event, voi
     }
 }
 
-esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio, bool steering, bool lights)
+esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio, bool steering, bool motor, bool lights)
 {
     supports_video = video;
     supports_audio = audio;
     supports_steering = steering;
+    supports_motor = motor;
     supports_lights = lights;
     esp_log_level_set("AGENT", ESP_LOG_WARN);
     command_queue = xQueueCreate(6, sizeof(signal_message_t));

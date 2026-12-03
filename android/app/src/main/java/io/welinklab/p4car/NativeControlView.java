@@ -61,6 +61,7 @@ final class NativeControlView extends FrameLayout {
     private boolean vertical;
     private boolean sound;
     private boolean lightsReady;
+    private boolean motorReady;
     private boolean communicationEnded;
     private RtcClient.Microphone mic;
     private String connectionMessage = "正在等待连接";
@@ -182,11 +183,26 @@ final class NativeControlView extends FrameLayout {
         steering.hint.setText(enabled ? "左右拖动，松手回中" : "等待转向连接");
     }
 
+    void motor(boolean enabled) {
+        if (motorReady == enabled) return;
+        throttle.joystick.release();
+        motorReady = enabled;
+        updateThrottleHint(0);
+    }
+
+    private void updateThrottleHint(int position) {
+        String direction = position > 0 ? "前进" : "后退";
+        if (motorReady) {
+            throttle.hint.setText(position == 0 ? "松手停止" : direction + " " + Math.abs(position) + "%");
+        } else if (lightsReady) throttle.hint.setText(position < 0 ? "倒车灯亮" : "后拉点亮倒车灯");
+        else throttle.hint.setText((position == 0 ? "停止" : direction) + " · 仅预览");
+    }
+
     void lights(boolean ready, boolean headlight, boolean pending) {
         boolean wasReady = lightsReady;
         lightsReady = ready;
         if (!ready && wasReady) throttle.joystick.release();
-        throttle.hint.setText(ready ? "后拉点亮倒车灯" : "停止 · 仅预览");
+        updateThrottleHint(0);
         headlightButton.setEnabled(ready && !pending);
         headlightButton.setSelected(headlight);
         headlightButton.setAlpha(ready ? (pending ? .72f : 1f) : .55f);
@@ -222,6 +238,7 @@ final class NativeControlView extends FrameLayout {
         if (ended) {
             setAudio(false, false, RtcClient.Microphone.OFF);
             steering(false);
+            motor(false);
             lights(false, false, false);
             connection("通讯已结束", RtcClient.Connection.IDLE);
         }
@@ -308,14 +325,14 @@ final class NativeControlView extends FrameLayout {
         int margin = dp(15);
         int content = width - margin * 2;
         int top = dp(47);
-        int available = Math.max(dp(150), height - top - dp(183));
+        int available = Math.max(dp(126), height - top - dp(210));
         int playerHeight = Math.min(content * 9 / 16, available);
         place(headline, content, dp(37), margin, dp(5));
         placeEnd(status, Math.max(dp(120), content / 2), dp(37), margin, dp(5));
         place(panel, content, playerHeight, margin, top);
         placeEnd(tools, -2, dp(38), margin + dp(8), top + dp(8));
         int padWidth = (content - dp(10)) / 2;
-        int padHeight = Math.max(dp(100), Math.min(dp(176), height - top - playerHeight - dp(76)));
+        int padHeight = Math.max(dp(100), Math.min(dp(204), height - top - playerHeight - dp(76)));
         int padTop = top + playerHeight + dp(10);
         place(throttle, padWidth, padHeight, margin, padTop);
         place(steering, padWidth, padHeight, margin + padWidth + dp(10), padTop);
@@ -345,11 +362,15 @@ final class NativeControlView extends FrameLayout {
         place(status, Math.min(sideWidth, (int) Math.ceil(status.getPaint().measureText(status.getText().toString()))
                 + status.getPaddingLeft() + status.getPaddingRight() + dp(1)), dp(32), left, top + dp(6));
 
-        int padSize = Math.min(dp(158), (int) ((height - insetTop - insetBottom) * .49f));
-        padSize = Math.max(0, Math.min(padSize, (safeWidth - dp(12)) / 2));
-        int padsTop = Math.max(top + dp(44), height - insetBottom - padSize - dp(10));
-        place(throttle, padSize, padSize, left, padsTop);
-        place(steering, padSize, padSize, width - right - padSize, padsTop);
+        int padBottom = height - insetBottom - dp(10);
+        int padRoom = Math.max(0, padBottom - top - dp(48));
+        int halfWidth = Math.max(0, (safeWidth - dp(16)) / 2);
+        int throttleWidth = Math.min(dp(134), halfWidth);
+        int throttleHeight = Math.min(padRoom, Math.min(dp(212), dp(118) + padRoom / 3));
+        int steeringWidth = Math.min(dp(224), halfWidth);
+        int steeringHeight = Math.min(dp(168), padRoom);
+        place(throttle, throttleWidth, throttleHeight, left, padBottom - throttleHeight);
+        place(steering, steeringWidth, steeringHeight, width - right - steeringWidth, padBottom - steeringHeight);
     }
 
     private int buttonWidth(TextView button, String text) {
@@ -482,12 +503,8 @@ final class NativeControlView extends FrameLayout {
             hint = label(instruction, 11, MUTED, false);
             joystick = new JoystickView(getContext(), vertical, name, position -> {
                 if (vertical) {
-                    if (lightsReady) {
-                        hint.setText(position < 0 ? "倒车灯亮" : "后拉点亮倒车灯");
-                        actions.throttle(position);
-                    } else {
-                        hint.setText(position == 0 ? instruction : (position > 0 ? "前进" : "后退") + " · 仅预览");
-                    }
+                    updateThrottleHint(position);
+                    if (motorReady || lightsReady) actions.throttle(position);
                 } else actions.steer(position);
             });
             addView(title, new LinearLayout.LayoutParams(-2, -2));

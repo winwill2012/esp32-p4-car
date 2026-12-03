@@ -115,11 +115,10 @@ function sendSteering(position) {
 }
 
 function sendThrottle(position) {
-  const reverse = Math.min(0, position);
-  if ((!hostVisible || document.hidden) && reverse !== 0) return false;
-  if (!call?.connected || !call.lights || signal?.readyState !== WebSocket.OPEN ||
-      (reverse !== 0 && signal.bufferedAmount > 1024)) return false;
-  send({ type: 'throttle', id: call.id, position: reverse });
+  if (!call?.connected || !(call.motor || call.lights) || signal?.readyState !== WebSocket.OPEN) return false;
+  if (position !== 0 && (!hostVisible || document.hidden || signal.bufferedAmount > 1024)) return false;
+  const type = call.motor ? 'drive' : 'throttle';
+  send({ type, id: call.id, position: call.motor ? position : Math.min(0, position) });
   return true;
 }
 
@@ -244,7 +243,7 @@ function renderLights() {
   headlightButton.disabled = !ready || call.headlightTimeout !== undefined;
   headlightButton.setAttribute('aria-pressed', String(Boolean(on)));
   headlightButton.setAttribute('aria-label', on ? '关闭前大灯' : '开启前大灯');
-  throttleMode.textContent = ready ? '倒车灯联动' : '仅预览';
+  throttleMode.textContent = call?.connected && call.motor ? '松手停止' : ready ? '倒车灯联动' : '仅预览';
 }
 
 headlightButton.addEventListener('click', () => {
@@ -549,6 +548,10 @@ function connect() {
       } else if (message.type === 'steering-ready') {
         active.steering = true;
         enableSteering(active.peer.connectionState === 'connected');
+      } else if (message.type === 'motor-ready' && !active.motor) {
+        releaseThrottle();
+        active.motor = true;
+        renderLights();
       } else if (message.type === 'lights-ready') {
         active.lights = true;
         renderLights();

@@ -121,11 +121,12 @@ function fromViewer(car, ws, raw) {
              message.sdp.startsWith('v=0') && message.sdp.length <= 13500) {
     send(device, `answer ${session.id}\n${message.sdp}`);
   } else if ((message.type === 'steer' && session.steering) ||
+             (message.type === 'drive' && session.motor) ||
              (message.type === 'throttle' && session.lights)) {
     const { position, type } = message;
     if (!Number.isInteger(position) || position < -100 || position > 100) return;
     const now = Date.now();
-    const last = type === 'steer' ? 'lastSteeringAt' : 'lastThrottleAt';
+    const last = type === 'steer' ? 'lastSteeringAt' : type === 'drive' ? 'lastDriveAt' : 'lastThrottleAt';
     if (position !== 0 && (now - (session[last] ?? 0) < 30 || device.bufferedAmount > 1024)) return;
     session[last] = now;
     send(device, `${type} ${session.id}\n${position} ${now}`);
@@ -151,6 +152,9 @@ function fromDevice(car, ws, message) {
     if (candidate.startsWith('candidate:')) send(viewer, JSON.stringify({ type, id, candidate }));
   } else if (type === 'steering-ready') {
     session.steering = true;
+    send(viewer, JSON.stringify({ type, id }));
+  } else if (type === 'motor-ready') {
+    session.motor = true;
     send(viewer, JSON.stringify({ type, id }));
   } else if (type === 'lights-ready') {
     session.lights = true;

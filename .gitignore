@@ -1,6 +1,7 @@
 firmware/.pio/
 firmware/managed_components/
 firmware/sdkconfig.waiken-p4
+firmware/sdkconfig.waiken-p4-v32
 firmware/src/config.local.h
 server/node_modules/
 .pio-core/
@@ -13,6 +14,7 @@ server/node_modules/
 miniprogram/project.private.config.json
 .android-build/
 android/.gradle/
+android/.idea/
 android/local.properties
 android/**/build/
 server/setup-output/

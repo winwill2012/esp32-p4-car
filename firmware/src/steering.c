@@ -5,8 +5,17 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "intercom.h"
+#include "sdkconfig.h"
 
+#ifdef WAIKEN_CB_V32
+#if CONFIG_ESP32P4_REV_MIN_FULL < 300
+#error "CB V3.2 requires a Rev 3.x sdkconfig. Regenerate sdkconfig.waiken-p4-v32."
+#endif
+// GPIO21 controls the display power switch on the CB V3.2.
+#define STEERING_GPIO 20
+#else
 #define STEERING_GPIO 21
+#endif
 #define SERVO_HZ 50
 #define SERVO_BITS 14
 #define SERVO_CENTER_US 1500

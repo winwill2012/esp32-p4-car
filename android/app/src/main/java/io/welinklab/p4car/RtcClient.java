@@ -55,6 +55,7 @@ final class RtcClient {
     interface Listener {
         void connection(String message, Connection state);
         void steering(boolean enabled);
+        void motor(boolean enabled);
         void lights(boolean ready, boolean headlight, boolean pending);
         void audio(boolean ready, boolean speaker, Microphone microphone);
         void quality(boolean standard, boolean canSwitch);
@@ -217,6 +218,10 @@ final class RtcClient {
                 active.steering = true;
                 listener.steering(active.connected);
                 break;
+            case "motor-ready":
+                active.motor = true;
+                listener.motor(active.connected);
+                break;
             case "lights-ready":
                 active.lights = true;
                 updateLights();
@@ -363,12 +368,14 @@ final class RtcClient {
             logTiming(active, "connected");
             if (!active.direct) reportSelectedPath(active, 3);
             listener.steering(active.steering);
+            listener.motor(active.motor);
             updateLights();
             updateAudio();
         } else if (state == PeerConnection.PeerConnectionState.DISCONNECTED) {
             neutral(active);
             active.connected = false;
             listener.steering(false);
+            listener.motor(false);
             updateLights();
             listener.connection("连接波动，正在恢复", Connection.CONNECTING);
             setMicrophone(false);
@@ -428,7 +435,9 @@ final class RtcClient {
 
     void sendThrottle(int position) {
         Call active = call;
-        if (active != null && active.lights) sendDrive(active, "throttle", Math.min(0, position));
+        if (active == null) return;
+        if (active.motor) sendDrive(active, "drive", position);
+        else if (active.lights) sendDrive(active, "throttle", Math.min(0, position));
     }
 
     private void sendDrive(Call active, String type, int position) {
@@ -439,7 +448,7 @@ final class RtcClient {
 
     private void neutral(Call active) {
         if (active.steering) sendDrive(active, "steer", 0);
-        if (active.lights) sendDrive(active, "throttle", 0);
+        if (active.motor || active.lights) sendThrottle(0);
     }
 
     void toggleHeadlight() {
@@ -649,6 +658,7 @@ final class RtcClient {
         }
         video.clear();
         listener.steering(false);
+        listener.motor(false);
         updateLights();
         updateAudio();
     }
@@ -692,7 +702,7 @@ final class RtcClient {
         AudioTrack microphoneTrack;
         String route;
         boolean answering, remoteSet, localSet, graceScheduled, answerSent, connected, steering;
-        boolean lights, headlight, headlightPending;
+        boolean motor, lights, headlight, headlightPending;
 
         Call(String id, boolean direct) { this.id = id; this.direct = direct; }
     }

@@ -76,6 +76,11 @@ void app_main(void)
 {
     bool lights_ready = lights_setup() == ESP_OK;
     bool steering_ready = steering_setup() == ESP_OK;
+#ifdef WAIKEN_CB_V32
+    bool motor_ready = motor_setup() == ESP_OK;
+#else
+    bool motor_ready = false;
+#endif
     cellular_start();
     const i2c_master_bus_config_t i2c = {
         .i2c_port = I2C_NUM_1, .sda_io_num = GPIO_NUM_28, .scl_io_num = GPIO_NUM_29,
@@ -102,6 +107,6 @@ void app_main(void)
     if (audio_ready) audio_start();
     if (camera_ready || audio_ready) {
         ESP_ERROR_CHECK(rtc_start(SIGNAL_URI, "Authorization: Bearer " DEVICE_KEY "\r\n",
-                                  camera_ready, audio_ready, steering_ready, lights_ready));
+                                  camera_ready, audio_ready, steering_ready, motor_ready, lights_ready));
     }
 }
