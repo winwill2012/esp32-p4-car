@@ -40,9 +40,24 @@ final class NativeVideoView extends TextureView implements TextureView.SurfaceTe
     }
 
     void clear() {
+        expectNextFrame();
+        renderer.clearImage();
+    }
+
+    void expectNextFrame() {
         frameWidth = 0;
         frameHeight = 0;
-        renderer.clearImage();
+    }
+
+    boolean captureFrame(EglRenderer.FrameListener listener) {
+        int longestSide = Math.max(frameWidth, frameHeight);
+        if (!initialized || !isAvailable() || longestSide == 0) return false;
+        renderer.addFrameListener(listener, Math.min(1f, 800f / longestSide));
+        return true;
+    }
+
+    void cancelCapture(EglRenderer.FrameListener listener) {
+        renderer.removeFrameListener(listener);
     }
 
     void release() {

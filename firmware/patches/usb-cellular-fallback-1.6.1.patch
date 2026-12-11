@@ -1,0 +1,220 @@
+--- a/hcd_dwc.c
++++ b/hcd_dwc.c
+@@ -16,6 +16,8 @@
+ #include "esp_intr_alloc.h"
+ #include "esp_err.h"
+ #include "esp_log.h"
++#include "esp_timer.h"
++#include "p4_usb_recovery.h"
+ #include "esp_memory_utils.h"
+ 
+ #include "hal/usb_dwc_hal.h"
+@@ -257,6 +259,15 @@
+     hcd_port_state_t state;
+     usb_speed_t speed;
+     hcd_port_event_t last_event;
++    // Keep these across HCD port recovery. The shared USB-A rail can stay powered
++    // while the core resets, so reapply the speed restriction on each bus reset.
++    unsigned hs_failures;
++    int64_t previous_failures_us[2];
++    int64_t hs_started_us;
++    bool watch_short_hs;
++    bool fs_applied;
++    bool root_air780e;
++    bool fs_after_at_recovery;
+     volatile TaskHandle_t task_waiting_port_notif;  // Task handle used for internal port events. Set by waiter, cleared by notifier
+     union {
+         struct {
+@@ -284,6 +295,8 @@
+ // With s_port_inited[] we can check if a port has been initialized -> to provide singleton handle for each root port
+ // Each peripheral is a root port
+ static bool s_port_inited[HCD_NUM_PORTS] = {0};
++// Fully initialized port objects used by modem recovery. Access under hcd_lock.
++static port_t *s_cellular_ports[HCD_NUM_PORTS];
+ 
+ // ------------------------------------------------- Forward Declare ---------------------------------------------------
+ 
+@@ -1364,6 +1377,50 @@
+     return ret;
+ }
+ 
++void p4_usb_set_root_air780e(void *root_port, bool is_air780e)
++{
++    port_t *port = root_port;
++    HCD_ENTER_CRITICAL();
++    if (port->state == HCD_PORT_STATE_ENABLED) {
++        port->root_air780e = is_air780e;
++    }
++    HCD_EXIT_CRITICAL();
++}
++
++void p4_usb_limit_air780e_recovery(void)
++{
++    HCD_ENTER_CRITICAL();
++    for (int i = 0; i < HCD_NUM_PORTS; ++i) {
++        port_t *port = s_cellular_ports[i];
++        if (port != NULL && port->root_air780e &&
++            port->state == HCD_PORT_STATE_ENABLED && port->hal->constant_config.hsphy_type) {
++            // A naturally negotiated FS link can otherwise come back at HS after a port cycle.
++            port->fs_after_at_recovery = true;
++        }
++    }
++    HCD_EXIT_CRITICAL();
++}
++
++// Three distinct failed attempts within 30 s; a stable link or isolated replug
++// does not consume a permanent retry. Only the V3.2 cellular HS core uses this.
++#define P4_USB_FAILURE_LIMIT 3U
++static void p4_record_link_failure(port_t *port, int64_t now_us)
++{
++    if (!port->hal->constant_config.hsphy_type || port->hs_failures >= P4_USB_FAILURE_LIMIT) {
++        return;
++    }
++    if (port->hs_failures == 2 && now_us - port->previous_failures_us[0] <= 30000000) {
++        port->hs_failures = P4_USB_FAILURE_LIMIT;
++        return;
++    }
++    // Retain the most recent two even when the oldest just fell outside the window.
++    port->previous_failures_us[0] = port->previous_failures_us[1];
++    port->previous_failures_us[1] = now_us;
++    if (port->hs_failures < 2) {
++        port->hs_failures++;
++    }
++}
++
+ static esp_err_t _port_cmd_reset(port_t *port)
+ {
+     esp_err_t ret;
+@@ -1398,6 +1455,13 @@
+     port->state = HCD_PORT_STATE_RESETTING;
+ 
+     // Place the bus into the reset state. If the port was previously enabled, a disabled event will occur after this
++    port->watch_short_hs = false;
++    port->root_air780e = false; // The next enumeration will identify the new attachment.
++    if (port->hs_failures >= P4_USB_FAILURE_LIMIT || port->fs_after_at_recovery) {
++        // HCFG.FSLSSupp must be set before the HS chirp on the same UTMI PHY.
++        usb_dwc_ll_hcfg_set_fsls_supp_only(port->hal->dev);
++        port->fs_applied = true;
++    }
+     usb_dwc_hal_port_toggle_reset(port->hal, true);
+     HCD_EXIT_CRITICAL();
+     vTaskDelay(pdMS_TO_TICKS(RESET_HOLD_MS));
+@@ -1433,7 +1497,12 @@
+     usb_dwc_hal_port_periodic_enable(port->hal);    // Enable periodic scheduling
+ 
+     ret = ESP_OK;
++    port->watch_short_hs = (port->speed == USB_SPEED_HIGH && !port->fs_applied);
++    port->hs_started_us = esp_timer_get_time();
+ bailout:
++    if (ret == ESP_ERR_INVALID_RESPONSE && port->last_event != HCD_PORT_EVENT_OVERCURRENT) {
++        p4_record_link_failure(port, esp_timer_get_time());
++    }
+     _port_reset_all_pipes(port);
+ exit:
+     return ret;
+@@ -1656,6 +1725,9 @@
+         _calculate_fifo_from_bias(port_obj, port_obj->hal);
+     }
+ 
++    HCD_ENTER_CRITICAL();
++    s_cellular_ports[port_number] = port_obj;
++    HCD_EXIT_CRITICAL();
+     esp_intr_enable(port_obj->isr_hdl);
+     *port_hdl = (hcd_port_handle_t)port_obj;
+     ESP_LOGD(HCD_DWC_TAG, "FIFO config lines: RX=%" PRIu32 ", PTX=%" PRIu32 ", NPTX=%" PRIu32,
+@@ -1697,6 +1769,7 @@
+                         && port->task_waiting_port_notif == NULL,
+                         ESP_ERR_INVALID_STATE);
+     s_port_inited[port->periph_idx] = false;
++    s_cellular_ports[port->periph_idx] = NULL;
+     esp_intr_disable(port->isr_hdl);
+     HCD_EXIT_CRITICAL();
+ 
+@@ -1713,6 +1786,7 @@
+     port_t *port = (port_t *)port_hdl;
+     xSemaphoreTake(port->port_mux, portMAX_DELAY);
+     HCD_ENTER_CRITICAL();
++    bool was_limited = port->fs_applied;
+     if (s_port_inited[port->periph_idx] && !port->flags.event_pending) { // Port events need to be handled first before issuing a command
+         port->flags.cmd_processing = 1;
+         switch (command) {
+@@ -1721,6 +1795,7 @@
+             break;
+         }
+         case HCD_PORT_CMD_POWER_OFF: {
++            port->watch_short_hs = false;
+             ret = _port_cmd_power_off(port);
+             break;
+         }
+@@ -1738,6 +1813,9 @@
+         }
+         case HCD_PORT_CMD_DISABLE: {
+             ret = _port_cmd_disable(port);
++            if (ret == ESP_OK) {
++                port->watch_short_hs = false;
++            }
+             break;
+         }
+ #ifdef AUTO_PM_LIGHT_SLEEP
+@@ -1749,8 +1827,17 @@
+         }
+         port->flags.cmd_processing = 0;
+     }
++    const bool notify_limit = !was_limited && port->fs_applied;
++    const bool after_at_recovery = port->fs_after_at_recovery;
+     HCD_EXIT_CRITICAL();
+     xSemaphoreGive(port->port_mux);
++    if (notify_limit) {
++        if (after_at_recovery) {
++            ESP_LOGW("p4_usb", "Air780E USB limited to full speed after AT recovery");
++        } else {
++            ESP_LOGW("p4_usb", "Cellular USB limited to full speed after repeated link failures");
++        }
++    }
+     return ret;
+ }
+ 
+@@ -1794,8 +1881,16 @@
+             break;
+         }
+         case HCD_PORT_EVENT_DISCONNECTION:
+-        case HCD_PORT_EVENT_ERROR:
++        case HCD_PORT_EVENT_ERROR: {
++            int64_t now_us = esp_timer_get_time();
++            if (port->watch_short_hs && now_us - port->hs_started_us <= 15000000) {
++                p4_record_link_failure(port, now_us);
++            }
++            port->watch_short_hs = false;
++            break;
++        }
+         case HCD_PORT_EVENT_OVERCURRENT: {
++            port->watch_short_hs = false;
+             break;
+         }
+         default: {
+--- a/usbh.c
++++ b/usbh.c
+@@ -18,6 +18,7 @@
+ #include "esp_heap_caps.h"
+ #include "hcd.h"
+ #include "usbh.h"
++#include "p4_usb_recovery.h"
+ #include "usb/usb_helpers.h"
+ #include "usb/usb_types_ch9.h"
+ 
+@@ -751,6 +752,15 @@
+ 
+ static inline void handle_prop_new_dev(device_t *dev_obj)
+ {
++    static const char *const speeds[] = {
++        [USB_SPEED_LOW] = "LS", [USB_SPEED_FULL] = "FS", [USB_SPEED_HIGH] = "HS",
++    };
++    const usb_device_desc_t *desc = dev_obj->constant.desc;
++    if (dev_obj->constant.parent_dev_hdl == NULL) {
++        p4_usb_set_root_air780e(dev_obj->constant.port_hdl, desc->idVendor == 0x19d1 && desc->idProduct == 0x0001);
++    }
++    ESP_LOGI("p4_usb", "USB device %04x:%04x enumerated at %s",
++             (unsigned)desc->idVendor, (unsigned)desc->idProduct, speeds[dev_obj->constant.speed]);
+     ESP_LOGD(USBH_TAG, "New device %d", dev_obj->constant.address);
+     usbh_event_data_t event_data = {
+         .event = USBH_EVENT_NEW_DEV,

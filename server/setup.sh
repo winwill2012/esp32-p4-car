@@ -55,6 +55,7 @@ if [[ -f .env ]]; then
     device_key=$(read_setting DEVICE_KEY)
     turn_secret=$(read_setting TURN_SECRET)
     cars=$(read_setting P4_CARS)
+    deepseek_api_key=$(read_setting DEEPSEEK_API_KEY)
 else
     turn_local_ip=${2:-}
     if [[ -z $turn_local_ip ]] && command -v ip >/dev/null; then
@@ -76,6 +77,9 @@ printf 'PUBLIC_IP=%s\nTURN_LOCAL_IP=%s\nDEVICE_KEY=%s\nTURN_SECRET=%s\n' \
     "$public_ip" "$turn_local_ip" "$device_key" "$turn_secret" > "$env_tmp"
 if [[ -n ${cars:-} ]]; then
     printf 'P4_CARS=%s\n' "$cars" >> "$env_tmp"
+fi
+if [[ -n ${deepseek_api_key:-} ]]; then
+    printf 'DEEPSEEK_API_KEY=%s\n' "$deepseek_api_key" >> "$env_tmp"
 fi
 mv -f -- "$env_tmp" .env
 

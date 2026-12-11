@@ -24,6 +24,10 @@ final class NativeControlView extends FrameLayout {
         void steer(int position);
         void throttle(int position);
         void headlight();
+        void environment();
+        void help();
+        void chooseControlMode();
+        void recenterTilt();
         void retry();
     }
 
@@ -45,12 +49,16 @@ final class NativeControlView extends FrameLayout {
     private final TextView pictureButton;
     private final TextView headlightButton;
     private final TextView fullButton;
+    private final TextView modeButton;
+    private final TextView environmentButton;
+    private final TextView helpButton;
     private final LinearLayout audio;
     private final TextView speakerButton;
     private final TextView microphoneButton;
     private final TextView communicationButton;
     private final Pad throttle;
     private final Pad steering;
+    private final TiltPanel tiltPanel;
     private final Actions actions;
     private boolean fullscreen;
     private RtcClient.Connection connectionState = RtcClient.Connection.IDLE;
@@ -62,7 +70,12 @@ final class NativeControlView extends FrameLayout {
     private boolean sound;
     private boolean lightsReady;
     private boolean motorReady;
+    private boolean steeringReady;
+    private boolean tiltMode;
+    private boolean tiltReady;
+    private int tiltPosition;
     private boolean communicationEnded;
+    private boolean probingEnvironment;
     private RtcClient.Microphone mic;
     private String connectionMessage = "正在等待连接";
     private boolean compactTools;
@@ -122,6 +135,12 @@ final class NativeControlView extends FrameLayout {
         LinearLayout.LayoutParams full = new LinearLayout.LayoutParams(-2, -1);
         full.leftMargin = dp(6);
         tools.addView(fullButton, full);
+        modeButton = button("控制方式", R.drawable.ic_control_mode, true, actions::chooseControlMode);
+        modeButton.setContentDescription("控制方式，当前为默认");
+        environmentButton = button("环境探测", R.drawable.ic_environment, true, actions::environment);
+        environmentButton.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        helpButton = button("请求帮助", R.drawable.ic_help, true, actions::help);
+        helpButton.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
 
         audio = new LinearLayout(context);
         speakerButton = button("开启声音", R.drawable.ic_sound, false, actions::speaker);
@@ -138,18 +157,25 @@ final class NativeControlView extends FrameLayout {
         communicationParams.leftMargin = dp(6);
         audio.addView(communicationButton, communicationParams);
 
-        throttle = new Pad("前进 / 后退", "停止 · 仅预览", true);
+        throttle = new Pad("前进 / 后退", "等待小车连接", true);
         steering = new Pad("转向", "等待转向连接", false);
         steering.joystick.setEnabled(false);
+        tiltPanel = new TiltPanel();
+        tiltPanel.setVisibility(GONE);
         addView(panel);
         addView(headline);
         addView(status);
         addView(tools);
+        addView(modeButton);
+        addView(environmentButton);
+        addView(helpButton);
         addView(audio);
         addView(throttle);
         addView(steering);
+        addView(tiltPanel);
         setCommunicationEnded(false);
         lights(false, false, false);
+        help(false, false);
         setAudio(false, false, RtcClient.Microphone.OFF);
         updateVideoStatus();
     }
@@ -161,7 +187,13 @@ final class NativeControlView extends FrameLayout {
         connectionMessage = message;
         updateStatusLabel();
         status.setTextColor(fullscreen ? Color.WHITE : isLive() ? GREEN : MUTED);
-        if (!isLive()) hasFrame = false;
+        if (!isLive()) {
+            hasFrame = false;
+            video.expectNextFrame();
+        }
+        updateThrottleAvailability();
+        if (!isLive()) tiltReady = false;
+        updateTiltPanel();
         updateVideoStatus();
     }
 
@@ -175,34 +207,88 @@ final class NativeControlView extends FrameLayout {
         connectionAnimation.setVisibility(loading ? VISIBLE : GONE);
         waiting.setVisibility(showing ? GONE : VISIBLE);
         resolution.setVisibility(showing && !fullscreen ? VISIBLE : GONE);
+        boolean canProbe = showing && !probingEnvironment;
+        environmentButton.setEnabled(canProbe);
+        environmentButton.setAlpha(canProbe || probingEnvironment ? 1f : .55f);
+    }
+
+    void setEnvironmentPending(boolean pending) {
+        probingEnvironment = pending;
+        environmentButton.setText(pending ? "探测中" : "环境探测");
+        environmentButton.setContentDescription(pending ? "正在分析摄像头照片" : "环境探测");
+        updateVideoStatus();
+    }
+
+    void help(boolean ready, boolean pending) {
+        helpButton.setText(pending ? "发送中" : "请求帮助");
+        helpButton.setContentDescription(pending ? "正在等待小车确认"
+                : ready ? "请求帮助" : "当前小车暂不可请求帮助");
+        helpButton.setEnabled(ready && !pending);
+        helpButton.setAlpha(ready ? 1f : .55f);
     }
 
     void steering(boolean enabled) {
-        if (!enabled) steering.joystick.release();
-        steering.joystick.setEnabled(enabled);
+        steeringReady = enabled;
+        boolean touchEnabled = enabled && !tiltMode;
+        if (!touchEnabled) steering.joystick.release();
+        steering.joystick.setEnabled(touchEnabled);
         steering.hint.setText(enabled ? "左右拖动，松手回中" : "等待转向连接");
+    }
+
+    void setTiltMode(boolean enabled) {
+        if (tiltMode == enabled) return;
+        releaseControls();
+        tiltMode = enabled;
+        steering(steeringReady);
+        steering.setVisibility(enabled ? GONE : VISIBLE);
+        tiltPanel.setVisibility(enabled ? VISIBLE : GONE);
+        modeButton.setContentDescription(enabled ? "控制方式，当前为陀螺仪" : "控制方式，当前为默认");
+        setTiltSteering(false, 0);
+        requestLayout();
+    }
+
+    void setTiltSteering(boolean ready, int position) {
+        tiltReady = ready;
+        tiltPosition = position;
+        updateTiltPanel();
+    }
+
+    private void updateTiltPanel() {
+        boolean canSteer = tiltMode && tiltReady && isLive();
+        String direction = tiltPosition < 0 ? "向左" : tiltPosition > 0 ? "向右" : "方向居中";
+        tiltPanel.setDirection(canSteer ? direction : isLive() ? "等待方向就绪" : "等待小车连接",
+                tiltMode && isLive());
     }
 
     void motor(boolean enabled) {
         if (motorReady == enabled) return;
         throttle.joystick.release();
         motorReady = enabled;
+        updateThrottleAvailability();
+    }
+
+    private void updateThrottleAvailability() {
+        boolean enabled = isLive() && (motorReady || lightsReady);
+        if (!enabled) throttle.joystick.release();
+        throttle.joystick.setEnabled(enabled);
         updateThrottleHint(0);
     }
 
     private void updateThrottleHint(int position) {
         String direction = position > 0 ? "前进" : "后退";
-        if (motorReady) {
+        if (!isLive()) {
+            throttle.hint.setText("等待小车连接");
+        } else if (motorReady) {
             throttle.hint.setText(position == 0 ? "松手停止" : direction + " " + Math.abs(position) + "%");
         } else if (lightsReady) throttle.hint.setText(position < 0 ? "倒车灯亮" : "后拉点亮倒车灯");
-        else throttle.hint.setText((position == 0 ? "停止" : direction) + " · 仅预览");
+        else throttle.hint.setText("油门不可用");
     }
 
     void lights(boolean ready, boolean headlight, boolean pending) {
         boolean wasReady = lightsReady;
         lightsReady = ready;
         if (!ready && wasReady) throttle.joystick.release();
-        updateThrottleHint(0);
+        updateThrottleAvailability();
         headlightButton.setEnabled(ready && !pending);
         headlightButton.setSelected(headlight);
         headlightButton.setAlpha(ready ? (pending ? .72f : 1f) : .55f);
@@ -270,6 +356,7 @@ final class NativeControlView extends FrameLayout {
         status.setPadding(enabled ? dp(9) : 0, 0, enabled ? dp(9) : 0, 0);
         throttle.style(enabled);
         steering.style(enabled);
+        tiltPanel.style(enabled);
         LinearLayout.LayoutParams animationSize = (LinearLayout.LayoutParams) connectionAnimation.getLayoutParams();
         animationSize.height = dp(enabled ? 112 : 78);
         connectionAnimation.setLayoutParams(animationSize);
@@ -282,9 +369,9 @@ final class NativeControlView extends FrameLayout {
     private void updateStatusLabel() {
         status.setContentDescription(connectionMessage);
         if (!fullscreen) status.setText(connectionMessage);
-        else if (isLive()) status.setText(connectionMessage.endsWith("P2P") ? "P2P"
-                : connectionMessage.endsWith("TURN") ? "TURN" : "已连接");
-        else status.setText(communicationEnded ? "已结束" : "连接中");
+        else if (isLive()) status.setText("已连接");
+        else status.setText(communicationEnded ? "已结束"
+                : connectionState == RtcClient.Connection.IDLE ? "未连接" : "连接中");
     }
 
     void releaseControls() {
@@ -319,9 +406,6 @@ final class NativeControlView extends FrameLayout {
             return;
         }
         compactTools = false;
-        setButtonLabel(headlightButton, "大灯");
-        setButtonLabel(pictureButton, "画面");
-        setButtonLabel(fullButton, "全屏");
         int margin = dp(15);
         int content = width - margin * 2;
         int top = dp(47);
@@ -330,12 +414,26 @@ final class NativeControlView extends FrameLayout {
         place(headline, content, dp(37), margin, dp(5));
         placeEnd(status, Math.max(dp(120), content / 2), dp(37), margin, dp(5));
         place(panel, content, playerHeight, margin, top);
+        int videoToolsWidth = buttonWidth(headlightButton, "大灯") + buttonWidth(pictureButton, "画面")
+                + buttonWidth(fullButton, "全屏") + dp(12);
+        boolean showToolText = content - videoToolsWidth >= dp(66);
+        setButtonPresentation(headlightButton, showToolText ? "大灯" : "");
+        setButtonPresentation(pictureButton, showToolText ? "画面" : "");
+        setButtonPresentation(fullButton, showToolText ? "全屏" : "");
+        if (!showToolText) videoToolsWidth = dp(126);
         placeEnd(tools, -2, dp(38), margin + dp(8), top + dp(8));
+        int modeWidth = arrangeModeButton(content - videoToolsWidth - dp(22));
+        place(modeButton, modeWidth, dp(38), margin + dp(8), top + dp(8));
+        place(environmentButton, buttonWidth(environmentButton, "环境探测"), dp(42),
+                margin + dp(8), top + playerHeight - dp(50));
+        placeEnd(helpButton, buttonWidth(helpButton, "请求帮助"), dp(42),
+                margin + dp(8), top + playerHeight - dp(50));
         int padWidth = (content - dp(10)) / 2;
         int padHeight = Math.max(dp(100), Math.min(dp(204), height - top - playerHeight - dp(76)));
         int padTop = top + playerHeight + dp(10);
         place(throttle, padWidth, padHeight, margin, padTop);
         place(steering, padWidth, padHeight, margin + padWidth + dp(10), padTop);
+        place(tiltPanel, padWidth, padHeight, margin + padWidth + dp(10), padTop);
         place(audio, content, dp(47), margin, padTop + padHeight + dp(10));
     }
 
@@ -359,18 +457,34 @@ final class NativeControlView extends FrameLayout {
         int toolsWidth = Math.min(sideWidth, compactTools ? dp(146) : fullToolsWidth);
         placeEnd(tools, toolsWidth, dp(44), right, top);
         place(audio, audioWidth, dp(44), left + (safeWidth - audioWidth) / 2, top);
-        place(status, Math.min(sideWidth, (int) Math.ceil(status.getPaint().measureText(status.getText().toString()))
-                + status.getPaddingLeft() + status.getPaddingRight() + dp(1)), dp(32), left, top + dp(6));
+        int statusWidth = Math.min(Math.max(0, sideWidth - dp(50)),
+                (int) Math.ceil(status.getPaint().measureText(status.getText().toString()))
+                        + status.getPaddingLeft() + status.getPaddingRight() + dp(1));
+        int modeWidth = arrangeModeButton(sideWidth - statusWidth - dp(6));
+        place(status, statusWidth, dp(32), left, top + dp(6));
+        place(modeButton, modeWidth, dp(44), left + statusWidth + dp(6), top);
 
         int padBottom = height - insetBottom - dp(10);
-        int padRoom = Math.max(0, padBottom - top - dp(48));
         int halfWidth = Math.max(0, (safeWidth - dp(16)) / 2);
         int throttleWidth = Math.min(dp(134), halfWidth);
-        int throttleHeight = Math.min(padRoom, Math.min(dp(212), dp(118) + padRoom / 3));
         int steeringWidth = Math.min(dp(224), halfWidth);
+        int environmentWidth = buttonWidth(environmentButton, "环境探测");
+        int helpWidth = buttonWidth(helpButton, "请求帮助");
+        int actionGap = dp(8);
+        int actionsWidth = environmentWidth + actionGap + helpWidth;
+        int centerWidth = safeWidth - throttleWidth - steeringWidth;
+        boolean fitBetweenPads = centerWidth >= actionsWidth + dp(10);
+        int padRoom = Math.max(0, padBottom - top - dp(fitBetweenPads ? 48 : 100));
+        int throttleHeight = Math.min(padRoom, Math.min(dp(212), dp(118) + padRoom / 3));
         int steeringHeight = Math.min(dp(168), padRoom);
         place(throttle, throttleWidth, throttleHeight, left, padBottom - throttleHeight);
         place(steering, steeringWidth, steeringHeight, width - right - steeringWidth, padBottom - steeringHeight);
+        place(tiltPanel, steeringWidth, steeringHeight, width - right - steeringWidth, padBottom - steeringHeight);
+        int actionsLeft = fitBetweenPads ? left + throttleWidth + (centerWidth - actionsWidth) / 2
+                : left + (safeWidth - actionsWidth) / 2;
+        int actionsTop = fitBetweenPads ? padBottom - dp(44) : top + dp(50);
+        place(environmentButton, environmentWidth, dp(44), actionsLeft, actionsTop);
+        place(helpButton, helpWidth, dp(44), actionsLeft + environmentWidth + actionGap, actionsTop);
     }
 
     private int buttonWidth(TextView button, String text) {
@@ -379,8 +493,19 @@ final class NativeControlView extends FrameLayout {
                 + (int) Math.ceil(button.getPaint().measureText(text)) + dp(1));
     }
 
+    private int arrangeModeButton(int available) {
+        String label = tiltMode ? "陀螺仪" : "控制方式";
+        int preferred = buttonWidth(modeButton, label);
+        boolean showText = available >= preferred;
+        setButtonPresentation(modeButton, showText ? label : "");
+        return showText ? preferred : dp(44);
+    }
+
     private void setButtonLabel(TextView button, String text) {
-        String label = fullscreen && compactTools ? "" : text;
+        setButtonPresentation(button, fullscreen && compactTools ? "" : text);
+    }
+
+    private void setButtonPresentation(TextView button, String label) {
         if (!TextUtils.equals(button.getText(), label)) button.setText(label);
         int gap = label.isEmpty() ? 0 : dp(4);
         if (button.getCompoundDrawablePadding() != gap) button.setCompoundDrawablePadding(gap);
@@ -489,6 +614,45 @@ final class NativeControlView extends FrameLayout {
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
 
+    private final class TiltPanel extends LinearLayout {
+        private final TextView title;
+        private final TextView direction;
+        private final TextView recenter;
+
+        TiltPanel() {
+            super(NativeControlView.this.getContext());
+            setOrientation(VERTICAL);
+            setGravity(Gravity.CENTER_HORIZONTAL);
+            setPadding(dp(8), dp(6), dp(8), dp(6));
+            title = label("倾斜手机转向", 14, INK, true);
+            title.setGravity(Gravity.CENTER);
+            direction = label("等待小车连接", 13, MUTED, false);
+            direction.setGravity(Gravity.CENTER);
+            recenter = button("方向回中", R.drawable.ic_recenter, false, actions::recenterTilt);
+            addView(title, new LinearLayout.LayoutParams(-1, -2));
+            addView(direction, new LinearLayout.LayoutParams(-1, 0, 1));
+            addView(recenter, new LinearLayout.LayoutParams(-2, dp(42)));
+            setDirection("等待小车连接", false);
+            style(false);
+        }
+
+        void setDirection(String text, boolean canRecenter) {
+            if (!TextUtils.equals(direction.getText(), text)) direction.setText(text);
+            recenter.setEnabled(canRecenter);
+            recenter.setAlpha(canRecenter ? 1f : .55f);
+        }
+
+        void style(boolean fullscreen) {
+            setBackground(shape(fullscreen ? 0xd51d3834 : Color.WHITE, 15));
+            title.setTextColor(fullscreen ? Color.WHITE : INK);
+            direction.setTextColor(fullscreen ? 0xffdaeee7 : MUTED);
+            int color = fullscreen ? Color.WHITE : GREEN;
+            recenter.setTextColor(color);
+            recenter.setCompoundDrawableTintList(ColorStateList.valueOf(color));
+            recenter.setBackground(ripple(fullscreen ? 0xd53b5c54 : LIGHT, 11));
+        }
+    }
+
     private final class Pad extends LinearLayout {
         final JoystickView joystick;
         final TextView title;
@@ -504,8 +668,8 @@ final class NativeControlView extends FrameLayout {
             joystick = new JoystickView(getContext(), vertical, name, position -> {
                 if (vertical) {
                     updateThrottleHint(position);
-                    if (motorReady || lightsReady) actions.throttle(position);
-                } else actions.steer(position);
+                    if ((position == 0 || isLive()) && (motorReady || lightsReady)) actions.throttle(position);
+                } else if (!tiltMode) actions.steer(position);
             });
             addView(title, new LinearLayout.LayoutParams(-2, -2));
             addView(joystick, new LinearLayout.LayoutParams(-1, 0, 1));

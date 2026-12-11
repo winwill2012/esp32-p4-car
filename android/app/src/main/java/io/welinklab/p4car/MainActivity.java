@@ -23,7 +23,9 @@ import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.view.Display;
 import android.view.Gravity;
+import android.view.Surface;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -80,6 +82,13 @@ public final class MainActivity extends Activity {
     private Switch directOnly;
     private ServerProfile profile;
     private RtcClient rtc;
+    private EnvironmentProbe environmentProbe;
+    private TiltSteering tiltSteering;
+    private boolean tiltMode;
+    private boolean tiltActive;
+    private boolean tiltRotating;
+    private boolean steeringReady;
+    private final Runnable finishTiltRotation = this::finishTiltRotation;
     private boolean settingsVisible;
     private boolean foreground;
     private boolean fullscreen;
@@ -148,11 +157,21 @@ public final class MainActivity extends Activity {
             @Override public void orientation(boolean h, boolean v) {
                 prefs.edit().putBoolean("flipX", h).putBoolean("flipY", v).apply();
             }
-            @Override public void steer(int position) { if (rtc != null) rtc.sendSteering(position); }
+            @Override public void steer(int position) {
+                if (!tiltMode && rtc != null) rtc.sendSteering(position);
+            }
             @Override public void throttle(int position) { if (rtc != null) rtc.sendThrottle(position); }
+            @Override public void chooseControlMode() { showControlModes(); }
+            @Override public void recenterTilt() { if (tiltActive) tiltSteering.recenter(); }
             @Override public void headlight() { if (rtc != null) rtc.toggleHeadlight(); }
+            @Override public void environment() { probeEnvironment(); }
+            @Override public void help() { if (rtc != null) rtc.requestHelp(); }
             @Override public void retry() { if (rtc != null) rtc.reconnect(); }
         }, prefs.getBoolean("flipX", false), prefs.getBoolean("flipY", true));
+        tiltSteering = new TiltSteering(this, this::displayRotation, this::sendTiltPosition);
+        tiltMode = prefs.getBoolean("tiltMode", false) && tiltSteering.isAvailable();
+        drive.setTiltMode(tiltMode);
+        environmentProbe = new EnvironmentProbe(drive.video());
         content.addView(drive, new FrameLayout.LayoutParams(MATCH, MATCH));
         settings = buildSettings();
         content.addView(settings, new FrameLayout.LayoutParams(MATCH, MATCH));
@@ -268,6 +287,11 @@ public final class MainActivity extends Activity {
     private ServerProfile loadProfile() {
         SharedPreferences prefs = getPreferences(MODE_PRIVATE);
         if (prefs.contains("key")) prefs.edit().remove("key").apply();
+        SharedPreferences.Editor obsoleteCodes = prefs.edit();
+        for (String key : prefs.getAll().keySet()) {
+            if (key.startsWith("environmentAccess:")) obsoleteCodes.remove(key);
+        }
+        obsoleteCodes.apply();
         try { return new ServerProfile(prefs.getString("ip", ""), prefs.getBoolean("direct", false),
                 prefs.getString("carId", ServerProfile.DEFAULT_CAR), prefs.getString("carName", "")); }
         catch (IllegalArgumentException error) { return null; }
@@ -314,10 +338,18 @@ public final class MainActivity extends Activity {
         if (rtc == null) {
             rtc = new RtcClient(this, drive.video(), new RtcClient.Listener() {
                 @Override public void connection(String message, RtcClient.Connection state) { drive.connection(message, state); }
-                @Override public void steering(boolean enabled) { drive.steering(enabled); }
+                @Override public void steering(boolean enabled) {
+                    steeringReady = enabled;
+                    drive.steering(enabled);
+                    updateTiltSteering();
+                }
                 @Override public void motor(boolean enabled) { drive.motor(enabled); }
                 @Override public void lights(boolean ready, boolean headlight, boolean pending) {
                     drive.lights(ready, headlight, pending);
+                }
+                @Override public void help(boolean ready, boolean pending) { drive.help(ready, pending); }
+                @Override public void helpResult(String message) {
+                    if (foreground && !settingsVisible && !communicationEnded && !isFinishing()) toast(message);
                 }
                 @Override public void audio(boolean ready, boolean sound, RtcClient.Microphone mic) { drive.setAudio(ready, sound, mic); }
                 @Override public void quality(boolean standard, boolean canSwitch) { drive.quality(standard, canSwitch); }
@@ -386,6 +418,8 @@ public final class MainActivity extends Activity {
                 picker.dismiss();
                 if (profile != current || settingsVisible || car.id().equals(current.carId)) return;
                 drive.releaseControls();
+                stopTiltSteering();
+                cancelEnvironmentProbe();
                 enableAfterPermission = false;
                 if (rtc != null) rtc.endCommunication();
                 profile = new ServerProfile(current.ip, current.directOnly, car.id(), car.name());
@@ -412,6 +446,8 @@ public final class MainActivity extends Activity {
         communicationEnded = true;
         enableAfterPermission = false;
         drive.releaseControls();
+        stopTiltSteering();
+        cancelEnvironmentProbe();
         if (rtc != null) rtc.endCommunication();
         drive.setCommunicationEnded(true);
     }
@@ -419,6 +455,80 @@ public final class MainActivity extends Activity {
     private void startCommunication() {
         communicationEnded = false;
         showDrive();
+    }
+
+    private void showControlModes() {
+        drive.releaseControls();
+        ControlDialog picker = new ControlDialog(this, "控制方式", R.drawable.ic_drive);
+        ControlDialog.Choice standard = picker.new Choice(0, 0, "默认", "双摇杆控制油门和方向", false);
+        standard.check(!tiltMode);
+        standard.setOnClickListener(view -> {
+            picker.dismiss();
+            setTiltMode(false);
+        });
+        picker.add(standard, 10);
+
+        boolean available = tiltSteering.isAvailable();
+        ControlDialog.Choice tilt = picker.new Choice(0, 0, "陀螺仪",
+                available ? "摇杆控制油门，左右倾斜手机转向" : "手机没有可用的姿态传感器", false);
+        tilt.check(tiltMode);
+        tilt.setOnClickListener(view -> {
+            picker.dismiss();
+            setTiltMode(true);
+        });
+        tilt.setEnabled(available);
+        tilt.setAlpha(available ? 1f : .55f);
+        picker.add(tilt, 8);
+        picker.show(drive, fullscreen);
+    }
+
+    private void setTiltMode(boolean enabled) {
+        if (tiltMode == enabled) return;
+        drive.releaseControls();
+        stopTiltSteering();
+        tiltMode = enabled;
+        getPreferences(MODE_PRIVATE).edit().putBoolean("tiltMode", tiltMode).apply();
+        drive.setTiltMode(tiltMode);
+        updateTiltSteering();
+    }
+
+    private int displayRotation() {
+        Display display = drive.getDisplay();
+        return display != null ? display.getRotation() : Surface.ROTATION_0;
+    }
+
+    private void sendTiltPosition(int position) {
+        if (!tiltActive && position != 0) return;
+        if (rtc != null) rtc.sendSteering(position);
+        drive.setTiltSteering(tiltActive, position);
+    }
+
+    private void updateTiltSteering() {
+        boolean active = tiltMode && steeringReady && foreground && !settingsVisible && !communicationEnded
+                && !tiltRotating && hasWindowFocus();
+        if (active == tiltActive) return;
+        if (!active) {
+            stopTiltSteering();
+            return;
+        }
+        tiltActive = tiltSteering.start();
+        drive.setTiltSteering(tiltActive, 0);
+        if (!tiltActive) {
+            setTiltMode(false);
+            toast("无法读取手机姿态，已切回默认控制。");
+        }
+    }
+
+    private void stopTiltSteering() {
+        if (!tiltActive) return;
+        tiltActive = false;
+        tiltSteering.stop();
+        drive.setTiltSteering(false, 0);
+    }
+
+    private void finishTiltRotation() {
+        tiltRotating = false;
+        updateTiltSteering();
     }
 
     private void toggleMicrophone() {
@@ -460,6 +570,7 @@ public final class MainActivity extends Activity {
     private void handleMicrophoneError(boolean resetAudio) {
         toast("系统麦克风无法录音，请检查系统麦克风开关后重试。");
         if (!resetAudio || rtc == null) return;
+        cancelEnvironmentProbe();
         boolean speakerEnabled = rtc.isSpeakerEnabled();
         rtc.release();
         rtc = null;
@@ -471,9 +582,35 @@ public final class MainActivity extends Activity {
 
     private void toast(String text) { Toast.makeText(this, text, Toast.LENGTH_LONG).show(); }
 
+    private void probeEnvironment() {
+        if (profile == null || settingsVisible || communicationEnded || !foreground || isFinishing()) return;
+        if (environmentProbe.start(profile, (report, error) -> {
+            drive.setEnvironmentPending(false);
+            if (error != null) {
+                toast(error);
+                return;
+            }
+            drive.releaseControls();
+            EnvironmentReportDialog.show(drive, fullscreen, report);
+        })) {
+            drive.setEnvironmentPending(true);
+        } else toast("暂时无法抓取摄像头画面，请稍后重试。");
+    }
+
+    private void cancelEnvironmentProbe() {
+        environmentProbe.cancel();
+        drive.setEnvironmentPending(false);
+    }
+
     private void setFullscreen(boolean enabled) {
         if (fullscreen == enabled) return;
         fullscreen = enabled;
+        if (tiltMode) {
+            tiltRotating = true;
+            stopTiltSteering();
+            outer.removeCallbacks(finishTiltRotation);
+            outer.postDelayed(finishTiltRotation, 650);
+        }
         drive.setFullscreen(enabled);
         toolbar.setVisibility(enabled ? View.GONE : View.VISIBLE);
         navigation.setVisibility(enabled ? View.GONE : View.VISIBLE);
@@ -495,12 +632,17 @@ public final class MainActivity extends Activity {
         outer.post(() -> {
             applySystemBars();
             outer.requestApplyInsets();
+            if (tiltRotating) {
+                outer.removeCallbacks(finishTiltRotation);
+                finishTiltRotation();
+            }
         });
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus && fullscreen) applySystemBars();
+        if (tiltSteering != null) updateTiltSteering();
     }
 
     @SuppressWarnings("deprecation")
@@ -539,8 +681,12 @@ public final class MainActivity extends Activity {
 
     private void updateForeground() {
         boolean active = foreground && !settingsVisible && !communicationEnded;
-        if (!active) drive.releaseControls();
+        if (!active) {
+            drive.releaseControls();
+            cancelEnvironmentProbe();
+        }
         if (rtc != null) rtc.setForeground(active);
+        updateTiltSteering();
     }
 
     @Override public void onBackPressed() {
@@ -550,7 +696,10 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        outer.removeCallbacks(finishTiltRotation);
+        stopTiltSteering();
         cancelCarDirectory();
+        environmentProbe.release();
         if (rtc != null) rtc.release();
         super.onDestroy();
     }

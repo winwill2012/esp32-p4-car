@@ -25,6 +25,7 @@ bool camera_set_standard(bool enabled);
 bool camera_supports_standard(void);
 void camera_start(void);
 void camera_enable(bool enabled);
+void camera_receiver_bandwidth(uint32_t bps);
 void camera_request_keyframe(void);
 uint32_t camera_width(void);
 uint32_t camera_height(void);
@@ -43,5 +44,8 @@ void lights_reset(void);
 
 esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio, bool steering, bool motor, bool lights);
 bool rtc_video_ready(void);
+bool rtc_signaling_recent(void);
+void cellular_health_link(bool up);
+esp_err_t cellular_health_start(void);
 void rtc_publish_audio(const uint8_t *data, size_t size, uint32_t pts);
 void rtc_publish_video(const uint8_t *data, size_t size, uint32_t pts);

@@ -100,6 +100,29 @@ static uint16_t standard_chroma_offsets[STANDARD_WIDTH / 2];
 static atomic_bool standard_requested;
 static atomic_bool streaming;
 static atomic_bool keyframe_requested;
+static atomic_uint receiver_bandwidth;
+
+void camera_receiver_bandwidth(uint32_t bps)
+{
+    atomic_store(&receiver_bandwidth, bps);
+}
+
+// REMB covers the remote receiver. Leave room for audio, control and retransmissions.
+// Apply changes in the encoder task only. Recover more slowly than we back off.
+static uint32_t next_video_bitrate(uint32_t current, uint32_t ceiling)
+{
+    uint32_t estimate = atomic_load(&receiver_bandwidth);
+    if (!estimate) return ceiling;
+    uint32_t target = estimate / 10 * 8;
+    if (target < 200000) target = 200000;
+    if (target > ceiling) target = ceiling;
+    if (target < current - current / 12) return target;
+    if (target >= current + current / 10 || target == ceiling) {
+        uint32_t step = current + current / 8;
+        return target < step ? target : step;
+    }
+    return current;
+}
 
 esp_err_t __real_esp_isp_new_processor(const esp_isp_processor_cfg_t *config, isp_proc_handle_t *processor);
 
@@ -424,6 +447,8 @@ static void camera_task(void *arg)
     int64_t next_frame = 0;
     int64_t last_keyframe = 0, next_exposure_update = 0, inspect_exposure_at = 0;
     uint8_t keyframe_interval = VIDEO_GOP;
+    uint32_t active_bitrate = 0, bitrate_ceiling = 0;
+    int64_t next_bitrate_update = 0;
     while (true) {
         bool enabled = atomic_load(&streaming);
         bool standard = atomic_load(&standard_requested);
@@ -451,6 +476,8 @@ static void camera_task(void *arg)
             }
             encoder_standard = standard;
             esp_h264_enc_hw_get_param_hd(encoder, &hardware_params);
+            active_bitrate = bitrate_ceiling = active_config.rc.bitrate;
+            next_bitrate_update = 0;
             keyframe_interval = VIDEO_GOP;
             last_keyframe = 0;
             ESP_LOGI(TAG, "Streaming H.264 %ux%u at %lu bit/s",
@@ -499,6 +526,15 @@ static void camera_task(void *arg)
             continue;
         }
         int64_t now = esp_timer_get_time();
+        if (hardware_params && now >= next_bitrate_update) {
+            uint32_t target = next_video_bitrate(active_bitrate, bitrate_ceiling);
+            if (target != active_bitrate &&
+                esp_h264_enc_set_bitrate((esp_h264_enc_param_handle_t)hardware_params, target) == ESP_H264_ERR_OK) {
+                active_bitrate = target;
+                ESP_LOGI(TAG, "Video bitrate set to %lu bit/s", (unsigned long)target);
+            }
+            next_bitrate_update = now + 1000000;
+        }
         uint8_t *input_frame = (buffer.index < CAMERA_BUFFERS && buffer.bytesused >= frame_size) ?
                                frames[buffer.index] + encoder_input_offset : NULL;
         if (shutter_limit && now >= next_exposure_update && input_frame) {

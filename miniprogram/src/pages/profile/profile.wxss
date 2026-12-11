@@ -40,8 +40,6 @@
   font-weight: 600;
 }
 
-.field + .field { margin-top: 30rpx; }
-
 .credential {
   height: 96rpx;
   padding: 0 22rpx;

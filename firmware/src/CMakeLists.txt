@@ -5,12 +5,19 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
 endif()
 
 idf_component_register(
-    SRCS "main.c" "audio.c" "camera.c" "rtc.c" "steering.c" "motor.c" "lights.c"
+    SRCS "main.c" "flash_log.c" "flash_log_store.c" "cellular_health.c" "ec20_status.c" "audio.c" "connection_voice.c" "camera.c" "rtc.c" "steering.c" "motor.c" "lights.c"
          ${opus_main_sources} ${opus_celt_sources} ${opus_silk_sources} ${opus_fixed_sources}
     INCLUDE_DIRS "."
     PRIV_INCLUDE_DIRS ${opus_include_dirs}
-    REQUIRES nvs_flash esp_netif esp_event esp_driver_i2s esp_driver_i2c esp_driver_gpio esp_driver_isp esp_driver_ledc esp_timer mbedtls esp_psram lwip
+    EMBED_FILES "prompts/voice_boot.pcm" "prompts/voice_network_up.pcm"
+                "prompts/voice_server_up.pcm" "prompts/voice_disconnected.pcm"
+                "prompts/voice_help.pcm"
+    REQUIRES nvs_flash esp_partition esp_app_format esp_netif esp_event esp_driver_i2s esp_driver_i2c esp_driver_gpio esp_driver_isp esp_driver_ledc esp_timer mbedtls esp_psram lwip
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE OPUS_BUILD FIXED_POINT DISABLE_FLOAT_API VAR_ARRAYS)
+if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
+    # Opus is compiled without its generated config.h. The SDK's libc supplies lrintf.
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE HAVE_LRINTF)
+endif()
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_isp_new_processor")

@@ -2,8 +2,10 @@ import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
+import { analyzeEnvironment } from './environment.mjs';
 
 const base = '/p4-intercom/rtc/';
+const helpRequestIntervalMs = 5000;
 const { DEVICE_KEY, PUBLIC_ORIGIN, TURN_SECRET, TURN_HOST } = process.env;
 const keyPattern = /^[a-f0-9]{64}$/;
 const carIdPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -48,6 +50,9 @@ const server = createServer((request, response) => {
       'Cache-Control': 'no-store',
     }).end(JSON.stringify({ cars: list }));
   }
+  if (request.method === 'POST' && request.url === base + 'environment') {
+    return void analyzeEnvironment(request, response);
+  }
   const asset = assets.get(request.url);
   if (!asset || !['GET', 'HEAD'].includes(request.method)) return response.writeHead(404).end();
   const [body, type] = asset;
@@ -73,7 +78,9 @@ function authorized(value, secret) {
 }
 
 function send(socket, message) {
-  if (socket?.readyState === WebSocket.OPEN && socket.bufferedAmount < 32768) socket.send(message);
+  if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount >= 32768) return false;
+  socket.send(message);
+  return true;
 }
 
 function credentials(sessionId, who) {
@@ -132,6 +139,14 @@ function fromViewer(car, ws, raw) {
     send(device, `${type} ${session.id}\n${position} ${now}`);
   } else if (message.type === 'headlight' && session.lights && typeof message.on === 'boolean') {
     send(device, `headlight ${session.id}\n${message.on ? 1 : 0}`);
+  } else if (message.type === 'request-help' && session.started && session.help) {
+    const now = performance.now();
+    if (now - (session.lastHelpAt ?? -Infinity) < helpRequestIntervalMs ||
+        !send(device, `request-help ${session.id}`)) {
+      return send(viewer, JSON.stringify({ type: 'help-unavailable', id: session.id }));
+    }
+    session.lastHelpAt = now;
+    session.awaitingHelpAck = true;
   } else if (message.type === 'restart') {
     send(device, `stop ${session.id}`);
     car.session = undefined;
@@ -158,6 +173,12 @@ function fromDevice(car, ws, message) {
     send(viewer, JSON.stringify({ type, id }));
   } else if (type === 'lights-ready') {
     session.lights = true;
+    send(viewer, JSON.stringify({ type, id }));
+  } else if (type === 'help-ready') {
+    session.help = true;
+    send(viewer, JSON.stringify({ type, id }));
+  } else if ((type === 'help-ack' || type === 'help-unavailable') && session.awaitingHelpAck) {
+    session.awaitingHelpAck = false;
     send(viewer, JSON.stringify({ type, id }));
   } else if (type === 'headlight-state' && session.lights && split > 0) {
     const value = message.slice(split + 1);

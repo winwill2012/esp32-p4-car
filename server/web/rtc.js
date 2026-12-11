@@ -35,6 +35,7 @@ const portrait = matchMedia('(orientation: portrait)');
 const STEERING_DEAD_ZONE = 0.06;
 const STEERING_UPDATE_MS = 40;
 const STEERING_HEARTBEAT_MS = 80;
+const RECOVERY_CHECK_MS = 4500;
 const DIRECT_OFFER_TIMEOUT_MS = 6500;
 const DIRECT_ICE_TIMEOUT_MS = 5500;
 const DIRECT_HANDSHAKE_TIMEOUT_MS = 9500;
@@ -369,6 +370,7 @@ function closeCall() {
     const previous = call;
     call = undefined;
     clearTimeout(previous.timeout);
+    clearTimeout(previous.recovery?.timer);
     clearTimeout(previous.headlightTimeout);
     previous.cancelIceWait?.();
     previous.peer.close();
@@ -442,6 +444,31 @@ function waitForIce(active, allowEarlyAnswer) {
   });
 }
 
+async function inboundBytes(peer) {
+  try {
+    let bytes = 0;
+    for (const stream of (await peer.getStats()).values()) {
+      if (stream.type === 'inbound-rtp') bytes += stream.bytesReceived ?? 0;
+    }
+    return bytes;
+  } catch {
+    return -1;
+  }
+}
+
+function waitForRecovery(active) {
+  clearTimeout(active.timeout);
+  clearTimeout(active.recovery?.timer);
+  const recovery = {before: inboundBytes(active.peer)};
+  active.recovery = recovery;
+  active.timeout = setTimeout(() => restart(active), RECOVERY_CHECK_MS * 2);
+  recovery.timer = setTimeout(async () => {
+    const [before, after] = await Promise.all([recovery.before, inboundBytes(active.peer)]);
+    if (call !== active || active.recovery !== recovery) return;
+    if (before < 0 || after <= before) restart(active);
+  }, RECOVERY_CHECK_MS);
+}
+
 function begin({ id, iceServers, stunServers }) {
   closeCall();
   renderQuality();
@@ -482,6 +509,8 @@ function begin({ id, iceServers, stunServers }) {
     if (call !== active) return;
     if (peer.connectionState === 'connected') {
       clearTimeout(active.timeout);
+      clearTimeout(active.recovery?.timer);
+      active.recovery = undefined;
       active.connected = true;
       gatherAllOnRetry = false;
       audioButton.disabled = false;
@@ -495,8 +524,7 @@ function begin({ id, iceServers, stunServers }) {
       releaseThrottle();
       active.connected = false;
       renderLights();
-      clearTimeout(active.timeout);
-      active.timeout = setTimeout(() => restart(active), 4500);
+      waitForRecovery(active);
     }
   };
   send({ type: 'start', id, mode: direct ? 'direct' : 'relay', quality: preferredQuality });

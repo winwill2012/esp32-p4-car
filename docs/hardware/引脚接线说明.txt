@@ -1,0 +1,7 @@
+前大灯：GPIO7
+倒车灯：GPIO8
+左转灯：GPIO9
+右转灯：GPIO10
+
+转向舵机 PWM 信号                                 GPIO20
+电机调速 PWM 信号（接电调信号线）     GPIO15

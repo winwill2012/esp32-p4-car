@@ -21,9 +21,19 @@ bash setup.sh 你的公网IPv4
 | 生成的文件 | 用途 |
 | --- | --- |
 | `setup-output/android-link.txt` | 在 Android App 的「设置」粘贴并保存。也可手动填写公网 IP |
-| `setup-output/config.local.h` | 复制到固件的 `firmware/src/config.local.h`，使用 PlatformIO 编译烧录 |
+| `setup-output/config.local.h` | 复制到 `firmware/src/config.local.h`，按[板型和 ESP-IDF 版本](../firmware/README.md)编译烧录 |
 
-公网访问者可直接打开控制页或在 App 中填写 IP。默认在同一次 ICE 协商中探测直连和 TURN 中继，可在 App 中选择仅直连。每辆小车同一时间允许一个控制会话。
+控制端可打开网页或在 App 中填写 IP。默认在同一次 ICE 协商中探测直连和 TURN 中继，可在 App 中选择仅直连。每辆小车同一时间允许一个控制会话。设备端用 `DEVICE_KEY` 鉴权，控制网页和 App 的观看会话没有用户级登录。请仅向有权限遥控车辆的网络或用户开放控制入口。开启环境探测后，同一入口也能发起会计费的分析请求。
+
+### 启用环境探测
+
+在服务器的 `.env` 中设置 `DEEPSEEK_API_KEY`，限制该文件的读取权限，然后运行 `docker compose up -d --build signaling`。Android App 连接服务器后即可使用环境探测。
+
+每次点击「环境探测」，App 会把当前小车画面的一帧作为 JPEG 上传到 `POST /p4-intercom/rtc/environment`。接口同一时间处理一次请求，单张照片最大 512 KiB。服务器把本次照片交给 DeepSeek 的 `deepseek-flash` 图像接口，并返回中文描述。 [DeepSeek 图像接口说明](https://api-docs.deepseek.com/guides/vision/)
+
+环境探测结果中的 `text` 可直接显示。`report` 提供概况 `scene`、人员 `people`、物体与障碍 `objects` 和前方通路 `path`。人员和物体列表的每项均包含名称 `name` 和描述 `detail`。只有可用的纯文字结果时，接口返回 `text`。
+
+「请求帮助」随当前小车的 WebRTC 信令会话发送。车端声明支持后，服务器才会转发按钮请求，并把车端受理确认返回给 App。同一会话的两次请求至少间隔 5 秒。
 
 ### 添加其他小车
 
@@ -33,7 +43,7 @@ bash setup.sh 你的公网IPv4
 P4_CARS='[{"id":"car-2","name":"小车 2","key":"用新生成的64位十六进制密钥替换"}]'
 ```
 
-在每辆新车的 `firmware/src/config.local.h` 中填写同一个 INTERCOM_HOST 和各自的 DEVICE_KEY，用 PlatformIO 编译烧录。运行 `docker compose up -d signaling` 应用配置，再从 Android App 控制页选择「切换小车」。H5 和微信小程序继续连接默认小车。
+在每辆新车的 `firmware/src/config.local.h` 中填写同一个 `INTERCOM_HOST` 和各自的 `DEVICE_KEY`，按[板型和 ESP-IDF 版本](../firmware/README.md)编译烧录。运行 `docker compose up -d signaling` 应用配置，再从 Android App 控制页选择「切换小车」。H5 和微信小程序继续连接默认小车。
 
 脚本会从 Linux 默认路由读取 TURN 的本机网卡地址。多网卡或云网络使用其他地址时，第二个参数可指定 TURN 绑定的本机 IPv4，例如 `bash setup.sh 你的公网IPv4 10.0.1.5`。公网地址经云平台映射时，TURN 的监听和中继端口需要保持原端口号。
 
@@ -60,6 +70,7 @@ npm install --omit=dev
 | `PUBLIC_ORIGIN` | 用户访问 H5 的 HTTPS 源，例如 `https://rc.example.com`，不带结尾斜杠 |
 | `TURN_HOST` | 客户端可访问的 TURN 域名或公网地址，不带协议和端口 |
 | `TURN_SECRET` | 与 coturn 的 `static-auth-secret` 一致的密钥 |
+| `DEEPSEEK_API_KEY` | 服务器调用 DeepSeek 的密钥，启用环境探测时设置 |
 
 手动试运行时，在环境变量已设置的终端执行 `node webrtc.mjs`。持续运行可以用 [p4-webrtc.service](p4-webrtc.service)，并按实际安装位置检查 `WorkingDirectory` 和 Node 路径。
 
@@ -70,6 +81,6 @@ npm install --omit=dev
 3. 放行 HTTPS 的 TCP 443，以及 TURN 的 UDP 3478。需要 TURN 的 TCP 备用链路时同时放行 TCP 3478。再放行与 coturn `min-port` 和 `max-port` 一致的 UDP 中继端口范围，本项目联调使用 49180–49219。
 4. 手机访问 `https://rc.example.com/p4-intercom/rtc/`，把示例域名换成自己的服务端地址。点击声音和麦克风按钮分别开启收听与说话。
 
-默认在同一次 ICE 协商中检查直连和 TURN 中继，界面按实际采用的路径标记 P2P 或 TURN。在 Android App「设置」开启「仅 P2P 直连」，或在 H5 地址末尾追加 `#ice=direct`，即可禁止使用 TURN。直连时服务器继续承担网页、信令及 STUN 探测。
+默认在同一次 ICE 协商中检查直连和 TURN 中继。H5 按实际采用的路径标记 P2P 或 TURN。在 Android App「设置」开启「仅 P2P 直连」，或在 H5 地址末尾追加 `#ice=direct`，即可禁止使用 TURN。直连时服务器继续承担网页、信令及 STUN 探测。
 
 `relay.mjs` 和 `nginx.conf` 保留了早期网页转发方案。当前固件和 H5 使用 WebRTC 的部署配置。

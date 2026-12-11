@@ -1,4 +1,5 @@
 # Name, Type, SubType, Offset, Size
 nvs,data,nvs,0x9000,0x4000
 phy_init,data,phy,0xf000,0x1000
+p4logs,data,0x40,0xbc0000,0x40000
 intercom,app,ota_0,0xd00000,0x300000

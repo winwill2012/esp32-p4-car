@@ -40,7 +40,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
+import java.security.cert.CertificateException;
+import java.security.cert.CertPathValidatorException;
 import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLPeerUnverifiedException;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -57,6 +60,8 @@ final class RtcClient {
         void steering(boolean enabled);
         void motor(boolean enabled);
         void lights(boolean ready, boolean headlight, boolean pending);
+        void help(boolean ready, boolean pending);
+        void helpResult(String message);
         void audio(boolean ready, boolean speaker, Microphone microphone);
         void quality(boolean standard, boolean canSwitch);
         void microphoneError(boolean resetAudio);
@@ -66,7 +71,9 @@ final class RtcClient {
     private static final int RELAY_OFFER_TIMEOUT = 18000;
     private static final int ICE_GATHER_TIMEOUT = 6500;
     private static final int ICE_GRACE = 250;
+    private static final int RECOVERY_CHECK_MS = 4500;
     private static final int MIC_START_TIMEOUT = 3500;
+    private static final int HELP_ACK_TIMEOUT = 4500;
     private static boolean webrtcInitialized;
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -169,13 +176,22 @@ final class RtcClient {
             }
             @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
                 boolean denied = response != null && response.code() == 403;
-                boolean invalidCertificate = error instanceof SSLException;
+                boolean invalidCertificate = certificateFailure(error);
                 String message = invalidCertificate ? "服务器证书校验失败"
-                        : denied ? "服务器拒绝连接" : "服务器连接失败，正在重试";
+                        : denied ? "服务器拒绝连接" : error instanceof SSLException
+                        ? "加密连接中断，正在重试" : "服务器连接失败，正在重试";
                 boolean retry = !denied && !invalidCertificate;
                 main.post(() -> socketEnded(ws, message, retry ? Connection.CONNECTING : Connection.IDLE, retry ? 2000 : 0));
             }
         });
+    }
+
+    private static boolean certificateFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SSLPeerUnverifiedException || cause instanceof CertificateException
+                    || cause instanceof CertPathValidatorException) return true;
+        }
+        return false;
     }
 
     private void socketEnded(WebSocket ws, String message, Connection state, int retryMs) {
@@ -233,6 +249,16 @@ final class RtcClient {
                 main.removeCallbacks(active.headlightTimeout);
                 updateLights();
                 break;
+            case "help-ready":
+                active.supportsHelp = true;
+                updateHelp();
+                break;
+            case "help-ack":
+                finishHelp(active, "小车已收到求助播报请求。");
+                break;
+            case "help-unavailable":
+                finishHelp(active, "小车暂时无法播放求助语音，请稍后重试。");
+                break;
             case "video-quality":
                 standard = "sd".equals(message.optString("quality"));
                 listener.quality(standard, !"hd-only".equals(message.optString("quality")));
@@ -248,7 +274,7 @@ final class RtcClient {
         List<PeerConnection.IceServer> turn = servers(message.optJSONArray("iceServers"));
         boolean direct = profile.directOnly || turn.isEmpty();
         if (direct && stun.isEmpty()) {
-            listener.connection("服务器未提供 P2P 直连配置", Connection.IDLE);
+            listener.connection("服务器缺少视频连接配置", Connection.IDLE);
             return;
         }
         List<PeerConnection.IceServer> candidates = new ArrayList<>();
@@ -268,8 +294,7 @@ final class RtcClient {
         }
         active.peer.setAudioRecording(false);
         active.peer.setAudioPlayout(false);
-        listener.connection(direct ? "正在尝试 P2P 直连" : relayOnlyRetry ? "正在建立 TURN 中继" : "正在协商连接路径",
-                Connection.CONNECTING);
+        listener.connection("正在连接小车", Connection.CONNECTING);
         send(object("type", "start", "id", active.id, "mode", direct ? "direct" : "relay",
                 "quality", standard ? "sd" : "hd"));
         main.postDelayed(active.watchdog, direct ? DIRECT_OFFER_TIMEOUT : RELAY_OFFER_TIMEOUT);
@@ -341,7 +366,8 @@ final class RtcClient {
             return;
         }
         SessionDescription local = active.peer.getLocalDescription();
-        if (!active.graceScheduled && local != null && local.description.contains(active.direct ? " typ srflx" : " typ relay")) {
+        // The device accepts our candidates in one SDP. Include later TURN candidates on a fallback attempt.
+        if (!relayOnlyRetry && !active.graceScheduled && local != null && local.description.contains(active.direct ? " typ srflx" : " typ relay")) {
             active.graceScheduled = true;
             main.postDelayed(active.iceDeadline, ICE_GRACE);
         }
@@ -363,13 +389,15 @@ final class RtcClient {
         if (state == PeerConnection.PeerConnectionState.CONNECTED) {
             active.connected = true;
             main.removeCallbacks(active.watchdog);
-            String route = active.direct ? "P2P" : active.route;
-            listener.connection(route == null ? "实时画面" : "实时画面 · " + route, Connection.LIVE);
+            main.removeCallbacks(active.recoveryCheck);
+            active.interruption++;
+            listener.connection("实时画面", Connection.LIVE);
             logTiming(active, "connected");
             if (!active.direct) reportSelectedPath(active, 3);
             listener.steering(active.steering);
             listener.motor(active.motor);
             updateLights();
+            updateHelp();
             updateAudio();
         } else if (state == PeerConnection.PeerConnectionState.DISCONNECTED) {
             neutral(active);
@@ -377,11 +405,42 @@ final class RtcClient {
             listener.steering(false);
             listener.motor(false);
             updateLights();
+            finishHelp(active, "连接已断开，未收到小车确认。");
             listener.connection("连接波动，正在恢复", Connection.CONNECTING);
             setMicrophone(false);
             main.removeCallbacks(active.watchdog);
-            main.postDelayed(active.watchdog, 4500);
+            main.removeCallbacks(active.recoveryCheck);
+            int interruption = ++active.interruption;
+            active.recoveryBytes = -1;
+            active.peer.getStats(report -> main.post(() -> {
+                if (call == active && active.interruption == interruption) {
+                    active.recoveryBytes = inboundBytes(report.getStatsMap());
+                }
+            }));
+            main.postDelayed(active.recoveryCheck, RECOVERY_CHECK_MS);
+            main.postDelayed(active.watchdog, 2 * RECOVERY_CHECK_MS);
         } else if (state == PeerConnection.PeerConnectionState.FAILED) restart(active, true);
+    }
+
+    private static long inboundBytes(Map<String, RTCStats> stats) {
+        long bytes = 0;
+        for (RTCStats stream : stats.values()) {
+            if (!"inbound-rtp".equals(stream.getType())) continue;
+            Object received = stream.getMembers().get("bytesReceived");
+            if (received instanceof Number) bytes += ((Number) received).longValue();
+        }
+        return bytes;
+    }
+
+    private void checkInterruptedMedia(Call active) {
+        if (call != active || active.connected) return;
+        int interruption = active.interruption;
+        active.peer.getStats(report -> main.post(() -> {
+            if (call != active || active.interruption != interruption) return;
+            if (active.recoveryBytes < 0 || inboundBytes(report.getStatsMap()) <= active.recoveryBytes) {
+                restart(active, true);
+            }
+        }));
     }
 
     private void reportSelectedPath(Call active, int checksLeft) {
@@ -392,7 +451,6 @@ final class RtcClient {
                 if (call != active || !active.connected) return;
                 if (route != null && !route.equals(active.route)) {
                     active.route = route;
-                    listener.connection("实时画面 · " + route, Connection.LIVE);
                     logTiming(active, "selected " + route);
                 }
                 if (checksLeft > 1) main.postDelayed(() -> reportSelectedPath(active, checksLeft - 1), 700);
@@ -466,6 +524,32 @@ final class RtcClient {
         listener.lights(ready, ready && active.headlight, ready && active.headlightPending);
     }
 
+    void requestHelp() {
+        Call active = call;
+        if (!foreground || active == null || !active.connected || !active.supportsHelp || active.helpPending) return;
+        if (!send(object("type", "request-help", "id", active.id))) {
+            listener.helpResult("求助请求发送失败，请稍后重试。");
+            return;
+        }
+        active.helpPending = true;
+        updateHelp();
+        main.postDelayed(active.helpTimeout, HELP_ACK_TIMEOUT);
+    }
+
+    private void updateHelp() {
+        Call active = call;
+        boolean ready = active != null && active.connected && active.supportsHelp;
+        listener.help(ready, ready && active.helpPending);
+    }
+
+    private void finishHelp(Call active, String message) {
+        boolean wasPending = active.helpPending;
+        active.helpPending = false;
+        main.removeCallbacks(active.helpTimeout);
+        updateHelp();
+        if (wasPending && foreground) listener.helpResult(message);
+    }
+
     void setStandard(boolean next) {
         if (standard == next) return;
         standard = next;
@@ -475,10 +559,11 @@ final class RtcClient {
 
     private void restart(Call active, boolean fallback) {
         if (call != active) return;
-        if (fallback && !active.direct) relayOnlyRetry = true;
+        // If TURN-only failed, restore all candidate types on the next attempt.
+        relayOnlyRetry = fallback && active.answerSent && !active.direct && !relayOnlyRetry;
         String id = active.id;
         closeCall();
-        listener.connection(fallback && relayOnlyRetry ? "正在切换 TURN 中继" : "正在重新建立连接", Connection.CONNECTING);
+        listener.connection("正在重新建立连接", Connection.CONNECTING);
         cancelSessionRetry();
         sessionRetry = () -> send(object("type", "restart", "id", id));
         main.postDelayed(sessionRetry, fallback && profile.directOnly ? 2500 : 180);
@@ -648,7 +733,9 @@ final class RtcClient {
             neutral(previous);
             stopMicrophone();
             call = null;
+            finishHelp(previous, "连接已结束，未收到小车确认。");
             main.removeCallbacks(previous.watchdog);
+            main.removeCallbacks(previous.recoveryCheck);
             main.removeCallbacks(previous.iceDeadline);
             main.removeCallbacks(previous.headlightTimeout);
             if (previous.receivedVideo != null) previous.receivedVideo.removeSink(video);
@@ -690,19 +777,23 @@ final class RtcClient {
         final long startedAt = SystemClock.elapsedRealtime();
         final List<IceCandidate> remoteCandidates = new ArrayList<>();
         final Runnable watchdog = () -> restart(this, true);
+        final Runnable recoveryCheck = () -> checkInterruptedMedia(this);
         final Runnable iceDeadline = () -> sendAnswer(this);
         final Runnable headlightTimeout = () -> {
             headlightPending = false;
             if (call == this) updateLights();
         };
+        final Runnable helpTimeout = () -> finishHelp(this, "小车暂未确认求助请求，请稍后重试。");
         PeerConnection peer;
         VideoTrack receivedVideo;
         RtpSender microphoneSender;
         AudioSource microphoneSource;
         AudioTrack microphoneTrack;
         String route;
+        int interruption;
+        long recoveryBytes;
         boolean answering, remoteSet, localSet, graceScheduled, answerSent, connected, steering;
-        boolean motor, lights, headlight, headlightPending;
+        boolean motor, lights, headlight, headlightPending, supportsHelp, helpPending;
 
         Call(String id, boolean direct) { this.id = id; this.direct = direct; }
     }

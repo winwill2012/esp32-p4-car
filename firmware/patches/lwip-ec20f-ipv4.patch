@@ -1,0 +1,91 @@
+--- a/ppp.c
++++ b/ppp.c
+@@ -88,6 +88,8 @@
+ #include "netif/ppp/ppp_opts.h"
+ #if PPP_SUPPORT /* don't build if not configured for use in lwipopts.h */
+ 
++#include <stdatomic.h>
++#include "p4_ppp_protocols.h"
+ #include "lwip/pbuf.h"
+ #include "lwip/stats.h"
+ #include "lwip/sys.h"
+@@ -162,6 +164,24 @@
+ unsigned link_connect_time;
+ int link_stats_valid;
+ #endif /* PPP_STATS_SUPPORT */
++
++static _Atomic(void *) ipv4_only_netif;
++static _Atomic(void *) lost_carrier_netif;
++
++void p4_ppp_set_lost_carrier_netif(void *netif)
++{
++  atomic_store(&lost_carrier_netif, netif);
++}
++
++void p4_ppp_set_ipv4_only_netif(void *netif)
++{
++  atomic_store(&ipv4_only_netif, netif);
++}
++
++bool p4_ppp_ipv6_enabled(const void *netif)
++{
++  return netif == NULL || netif != atomic_load(&ipv4_only_netif);
++}
+ 
+ /*
+  * PPP Data Link Layer "protocol" table.
+@@ -336,6 +356,11 @@
+ {
+   LWIP_ASSERT_CORE_LOCKED();
+ 
++  /* The USB bearer has physically disappeared; a re-enumerated modem
++   * cannot acknowledge the previous session's LCP Terminate-Request. */
++  if (pcb->ctx_cb != NULL && pcb->ctx_cb == atomic_load(&lost_carrier_netif)) {
++    nocarrier = 1;
++  }
+   pcb->err_code = PPPERR_USER;
+ 
+   /* holdoff phase, cancel the reconnection */
+@@ -879,6 +904,12 @@
+     }
+   }
+ #endif /* CCP_SUPPORT */
++
++#if PPP_IPV6_SUPPORT
++  if ((protocol == PPP_IPV6CP || protocol == PPP_IPV6) && !p4_ppp_ipv6_enabled(pcb->ctx_cb)) {
++    goto unsupported_protocol;
++  }
++#endif
+ 
+   switch (protocol) {
+ 
+@@ -964,6 +995,9 @@
+ #endif /* UNUSED */
+       }
+ 
++#if PPP_IPV6_SUPPORT
++unsupported_protocol:
++#endif
+ #if PPP_DEBUG
+ #if PPP_PROTOCOLNAME
+       pname = protocol_name(protocol);
+--- a/auth.c
++++ b/auth.c
+@@ -104,6 +104,7 @@
+ #endif /* UNUSED */
+ 
+ #include "netif/ppp/ppp_impl.h"
++#include "p4_ppp_protocols.h"
+ 
+ #include "netif/ppp/fsm.h"
+ #include "netif/ppp/lcp.h"
+@@ -977,6 +978,9 @@
+      */
+     for (i = 0; (protp = protocols[i]) != NULL; ++i)
+ 	if (protp->protocol < 0xC000
++#if PPP_IPV6_SUPPORT
++            && (protp->protocol != PPP_IPV6CP || p4_ppp_ipv6_enabled(pcb->ctx_cb))
++#endif
+ #if CCP_SUPPORT
+ 	    && protp->protocol != PPP_CCP
+ #endif /* CCP_SUPPORT */

@@ -129,7 +129,7 @@ dependencies:
       require: private
       version: '>=5.3'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.0.0
   espressif/esp_video:
@@ -198,7 +198,7 @@ dependencies:
       require: private
       version: '>=5.1'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     targets:
     - esp32s2
@@ -248,7 +248,7 @@ dependencies:
       require: private
       version: '>=4.4'
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 0.1.0
   idf:
@@ -261,9 +261,13 @@ direct_dependencies:
 - espressif/esp_codec_dev
 - espressif/esp_h264
 - espressif/esp_peer
+- espressif/esp_sccb_intf
 - espressif/esp_video
 - espressif/esp_websocket_client
+- espressif/iot_usbh_cdc
 - espressif/iot_usbh_modem
-manifest_hash: 18e19a9decc36bf145b9f46227a98828bd634336acd4527eda35c1d023506114
+- espressif/modem_at
+- idf
+manifest_hash: abd90722fbb0bf6fb0df5a7c73cf776a4c00d771f037acf8734a02b12c4054b8
 target: esp32p4
 version: 2.0.0

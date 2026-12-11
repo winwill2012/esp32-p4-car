@@ -1,4 +1,10 @@
 firmware/.pio/
+firmware/.idf-tools/
+firmware/build/
+firmware/build-*/
+firmware/sdkconfig.cb-*
+firmware/sdkconfig.old
+firmware/logs/
 firmware/managed_components/
 firmware/sdkconfig.waiken-p4
 firmware/sdkconfig.waiken-p4-v32
@@ -21,3 +27,5 @@ server/setup-output/
 server/.env.*
 server/.setup.lock
 dist/
+/tmp/
+__pycache__/

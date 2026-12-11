@@ -1,0 +1,292 @@
+--- a/iot_usbh_cdc.c
++++ b/iot_usbh_cdc.c
+@@ -4,6 +4,7 @@
+ * SPDX-License-Identifier: Apache-2.0
+ */
+ 
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/queue.h>
+@@ -46,6 +47,7 @@
+     usb_host_client_handle_t cdc_client_hdl;             /*!< USB Host handle reused for all CDC-ACM devices in the system */
+     EventGroupHandle_t event_group;
+     SemaphoreHandle_t open_close_mutex;
++    bool in_retry_pending; // Owned by the CDC USB client task
+     SLIST_HEAD(list_cb, dev_event_cb_s) dev_event_cb_list;
+     SLIST_HEAD(list_dev_port, usbh_cdc_port_s) cdc_devices_port_list;   /*!< List of opened ports */
+     SLIST_HEAD(list_dev, usbh_cdc_dev_s) cdc_devices_list;   /*!< List of opened devices */
+@@ -76,6 +78,12 @@
+         SemaphoreHandle_t out_xfer_free_sem;
+         SemaphoreHandle_t out_mux;
+         usb_transfer_t *in_xfer;           // IN data transfer
++        bool recover_bulk;              // Air780E modem interface
++        _Atomic unsigned out_writers; // Pins the direct-write handle across concurrent close
++        enum { OUT_READY, OUT_RESET_NEEDED, OUT_CHECK_COMPLETION, OUT_DEVICE_GONE } out_state;
++        bool in_retry_pending;
++        TickType_t in_retry_started;
++        TickType_t in_retry_delay;    // Keep backoff until a transfer completes
+         uint16_t in_mps;                   // IN endpoint Maximum Packet Size
+         uint8_t *in_data_buffer_base;      // Pointer to IN data buffer in usb_transfer_t
+         const usb_intf_desc_t *intf_desc;  // Pointer to data interface descriptor
+@@ -88,7 +96,7 @@
+     RingbufHandle_t out_ringbuf_handle;    /*!< out ringbuffer handle of corresponding interface */
+     size_t out_ringbuf_size;
+     SLIST_ENTRY(usbh_cdc_port_s) list_entry;
+-    bool to_close;                       /*!< Flag to indicate if the port is to be closed */
++    _Atomic bool to_close;                       /*!< Flag to indicate if the port is to be closed */
+ } usbh_cdc_port_t;
+ 
+ static usbh_cdc_obj_t *p_usbh_cdc_obj = NULL;
+@@ -97,6 +105,7 @@
+ static esp_err_t _cdc_dev_ctrl_allocate(usbh_cdc_dev_t *cdc_dev);
+ static esp_err_t _cdc_dev_ctrl_free(usbh_cdc_dev_t *cdc_dev);
+ static void _cdc_tx_xfer_submit(usb_transfer_t *out_xfer);
++static TickType_t service_in_retries(usbh_cdc_obj_t *obj);
+ 
+ /*--------------------------------- CDC Buffer Handle Code [RINGBUF_TYPE_BYTEBUF] --------------------------------------*/
+ static size_t _get_ringbuf_len(RingbufHandle_t ringbuf_hdl)
+@@ -222,13 +231,15 @@
+     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // Task will be resumed from cdc_acm_host_install()
+     usbh_cdc_obj_t *usbh_cdc_obj = p_usbh_cdc_obj; // Make local copy of the driver's handle
+     assert(usbh_cdc_obj->cdc_client_hdl);
++    TickType_t wait = portMAX_DELAY;
+     // Start handling client's events
+     while (1) {
+-        usb_host_client_handle_events(usbh_cdc_obj->cdc_client_hdl, portMAX_DELAY);
++        usb_host_client_handle_events(usbh_cdc_obj->cdc_client_hdl, wait);
+         EventBits_t events = xEventGroupGetBits(usbh_cdc_obj->event_group);
+         if (events & CDC_TEARDOWN) {
+             break;
+         }
++        wait = service_in_retries(usbh_cdc_obj);
+     }
+     xEventGroupSetBits(usbh_cdc_obj->event_group, CDC_TEARDOWN_COMPLETE);
+     vTaskDelete(NULL);
+@@ -495,8 +506,7 @@
+     assert(transfer);
+     ESP_RETURN_ON_ERROR(usb_host_endpoint_halt(dev_hdl, transfer->bEndpointAddress), TAG, "usb_host_endpoint_halt failed");
+     ESP_RETURN_ON_ERROR(usb_host_endpoint_flush(dev_hdl, transfer->bEndpointAddress), TAG, "usb_host_endpoint_flush failed");
+-    usb_host_endpoint_clear(dev_hdl, transfer->bEndpointAddress);
+-    return ESP_OK;
++    return usb_host_endpoint_clear(dev_hdl, transfer->bEndpointAddress);
+ }
+ 
+ static inline esp_err_t _cdc_host_transfer_submit(usbh_cdc_port_t *cdc_port, usb_transfer_t *xfer)
+@@ -505,6 +515,54 @@
+         return ESP_ERR_INVALID_STATE;
+     }
+     return usb_host_transfer_submit(xfer);
++}
++
++static void schedule_in_retry(usbh_cdc_port_t *port)
++{
++    // No IN transfer is in flight here. Leave the client free to handle DEV_GONE.
++    const TickType_t first = pdMS_TO_TICKS(50);
++    const TickType_t max_delay = pdMS_TO_TICKS(2000);
++    TickType_t delay = port->data.in_retry_delay;
++    port->data.in_retry_delay = delay == 0 ? first : (delay >= max_delay / 2 ? max_delay : delay * 2);
++    port->data.in_retry_started = xTaskGetTickCount();
++    port->data.in_retry_pending = true;
++    p_usbh_cdc_obj->in_retry_pending = true;
++}
++
++static TickType_t service_in_retries(usbh_cdc_obj_t *obj)
++{
++    if (!obj->in_retry_pending) return portMAX_DELAY;
++    // A close may be waiting for completions on this very task. Never wait for
++    // its mutex, and never keep a transfer or port pointer across event dispatch.
++    if (xSemaphoreTake(obj->open_close_mutex, 0) != pdTRUE) return pdMS_TO_TICKS(50);
++    TickType_t wait = portMAX_DELAY;
++    usbh_cdc_port_t *port;
++    SLIST_FOREACH(port, &obj->cdc_devices_port_list, list_entry) {
++        if (!port->data.in_retry_pending || port->to_close) continue;
++        TickType_t elapsed = xTaskGetTickCount() - port->data.in_retry_started;
++        if (elapsed >= port->data.in_retry_delay) {
++            usb_transfer_t *in = port->data.in_xfer;
++            esp_err_t err = _cdc_reset_transfer_endpoint(port->cdc_dev->dev_hdl, in);
++            if (err == ESP_OK) {
++                err = _cdc_host_transfer_submit(port, in);
++                if (err == ESP_OK || err == ESP_ERR_NOT_FINISHED) {
++                    // usb_host_transfer_submit returns NOT_FINISHED only if this
++                    // URB is already in flight. Its callback owns the next poll.
++                    port->data.in_retry_pending = false;
++                    continue;
++                }
++            }
++            ESP_LOGW(TAG, "Air780E IN restart failed, EP:%d, error %d",
++                     in->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_NUM_MASK, (int)err);
++            schedule_in_retry(port);
++            elapsed = 0;
++        }
++        TickType_t remaining = port->data.in_retry_delay - elapsed;
++        if (remaining < wait) wait = remaining;
++    }
++    obj->in_retry_pending = wait != portMAX_DELAY;
++    xSemaphoreGive(obj->open_close_mutex);
++    return wait;
+ }
+ 
+ static void notif_xfer_cb(usb_transfer_t *notif_xfer)
+@@ -572,7 +630,17 @@
+             cdc_port->cbs.recv_data((usbh_cdc_port_handle_t)cdc_port, cdc_port->cbs.user_data);
+         }
+ 
+-        _cdc_host_transfer_submit(cdc_port, in_xfer);
++        if (cdc_port->data.in_retry_delay) {
++            ESP_LOGI(TAG, "Air780E IN polling resumed, EP:%d",
++                     in_xfer->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_NUM_MASK);
++            cdc_port->data.in_retry_delay = 0;
++        }
++        esp_err_t err = _cdc_host_transfer_submit(cdc_port, in_xfer);
++        if (cdc_port->data.recover_bulk && !cdc_port->to_close && err != ESP_OK && err != ESP_ERR_NOT_FINISHED) {
++            ESP_LOGW(TAG, "Air780E IN submit failed, EP:%d, error %d",
++                     in_xfer->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_NUM_MASK, (int)err);
++            schedule_in_retry(cdc_port);
++        }
+         retry_count = 0;
+         return;
+     }
+@@ -582,6 +650,10 @@
+     default:
+         // Any other error
+         ESP_LOGW(TAG, "IN Transfer failed, EP:%d, status %d", in_xfer->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_NUM_MASK, in_xfer->status);
++        if (cdc_port->data.recover_bulk && in_xfer->status == USB_TRANSFER_STATUS_ERROR) {
++            if (!cdc_port->to_close) schedule_in_retry(cdc_port);
++            break;
++        }
+         if (retry_count++ < CONFIG_USBH_CDC_IN_EP_RETRY_COUNT) {
+             _cdc_reset_transfer_endpoint(cdc_port->cdc_dev->dev_hdl, in_xfer);
+             _cdc_host_transfer_submit(cdc_port, in_xfer);
+@@ -590,10 +662,36 @@
+     }
+ }
+ 
++// This Air780E interface has one OUT URB and no output ring. State and buffer
++// ownership pass between the submitting writer and its completion via the token.
++static void air_out_done(usbh_cdc_port_t *port, usb_transfer_t *out)
++{
++    int ep = out->bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_NUM_MASK;
++    if (out->status == USB_TRANSFER_STATUS_COMPLETED) {
++        if (port->data.out_state == OUT_CHECK_COMPLETION) {
++            ESP_LOGI(TAG, "Air780E OUT sending resumed, EP:%d", ep);
++        }
++        port->data.out_state = OUT_READY;
++    } else if (out->status == USB_TRANSFER_STATUS_NO_DEVICE) {
++        port->data.out_state = OUT_DEVICE_GONE;
++    } else {
++        // Includes cancellation. Never replay a frame whose delivery is unknown.
++        port->data.out_state = OUT_RESET_NEEDED;
++        if (out->status != USB_TRANSFER_STATUS_CANCELED) {
++            ESP_LOGW(TAG, "OUT Transfer failed, EP:%d, status %d", ep, out->status);
++        }
++    }
++    xSemaphoreGive(port->data.out_xfer_free_sem);
++}
++
+ static void out_xfer_cb(usb_transfer_t *out_xfer)
+ {
+     usbh_cdc_port_t *cdc_port = (usbh_cdc_port_t *)out_xfer->context;
+ 
++    if (cdc_port->data.recover_bulk && !cdc_port->out_ringbuf_handle) {
++        air_out_done(cdc_port, out_xfer);
++        return;
++    }
+     switch (out_xfer->status) {
+     case USB_TRANSFER_STATUS_COMPLETED: {
+         if (cdc_port->out_ringbuf_handle) {
+@@ -791,6 +889,8 @@
+     usbh_cdc_parsed_info_t cdc_info = {0};
+     ESP_GOTO_ON_ERROR(cdc_parse_interface_descriptor(device_desc, config_desc, port_config->itf_num, &cdc_info), err, TAG, "Could not parse descriptor on interface %d", port_config->itf_num);
+ 
++    cdc_port->data.recover_bulk = device_desc->idVendor == 0x19d1 && device_desc->idProduct == 0x0001 &&
++                                port_config->itf_num == 2;
+     cdc_port->cbs = port_config->cbs;
+     cdc_port->out_ringbuf_size = port_config->out_ringbuf_size;
+     cdc_port->in_ringbuf_size = port_config->in_ringbuf_size;
+@@ -931,6 +1031,9 @@
+     SLIST_REMOVE(&(p_usbh_cdc_obj->cdc_devices_port_list), cdc_port, usbh_cdc_port_s, list_entry);
+     CDC_EXIT_CRITICAL();
+ 
++    // The removed port cannot admit new writers. Drain writers that already
++    // passed the handle check (including those still waiting for out_mux).
++    while (atomic_load(&cdc_port->data.out_writers)) vTaskDelay(1);
+     xSemaphoreTake(cdc_port->data.out_mux, portMAX_DELAY); // wait for all the writers to finish
+ 
+     // Only try to reset endpoints and release interfaces if device is still connected
+@@ -1056,6 +1159,43 @@
+     return ret;
+ }
+ 
++static esp_err_t air_write(usbh_cdc_port_t *port, const uint8_t *buf, size_t length, TickType_t wait)
++{
++    usb_transfer_t *out = port->data.out_xfer;
++    if (length > out->data_buffer_size) return ESP_ERR_INVALID_SIZE;
++    // Close can run on the USB client that delivers completions. Periodically
++    // observe its flag, including for a writer that requested portMAX_DELAY.
++    TimeOut_t timeout;
++    vTaskSetTimeOutState(&timeout);
++    const TickType_t slice = pdMS_TO_TICKS(100);
++    while (!port->to_close) {
++        if (xSemaphoreTake(port->data.out_xfer_free_sem, wait < slice ? wait : slice) == pdTRUE) {
++            esp_err_t err = ESP_ERR_INVALID_STATE;
++            if (port->to_close || port->data.out_state == OUT_DEVICE_GONE) goto release;
++            if (port->data.out_state == OUT_RESET_NEEDED) {
++                err = _cdc_reset_transfer_endpoint(port->cdc_dev->dev_hdl, out);
++                if (err != ESP_OK) {
++                    ESP_LOGW(TAG, "Air780E OUT restart failed, error %d", (int)err);
++                    goto release;
++                }
++                port->data.out_state = OUT_CHECK_COMPLETION;
++            }
++            memcpy(out->data_buffer, buf, length);
++            out->num_bytes = length;
++            err = _cdc_host_transfer_submit(port, out);
++            // Only a submitted/in-flight URB owns the token until its callback.
++            if (err == ESP_OK || err == ESP_ERR_NOT_FINISHED) return err;
++            port->data.out_state = OUT_RESET_NEEDED;
++            ESP_LOGW(TAG, "Air780E OUT submit failed, error %d", (int)err);
++release:
++            xSemaphoreGive(port->data.out_xfer_free_sem);
++            return err;
++        }
++        if (xTaskCheckForTimeOut(&timeout, &wait) == pdTRUE) return ESP_ERR_TIMEOUT;
++    }
++    return ESP_ERR_INVALID_STATE;
++}
++
+ esp_err_t usbh_cdc_write_bytes(usbh_cdc_port_handle_t cdc_port_handle, const uint8_t *buf, size_t length, TickType_t ticks_to_wait)
+ {
+     ESP_RETURN_ON_FALSE(p_usbh_cdc_obj != NULL, ESP_ERR_INVALID_STATE, TAG, "usb cdc is not installed");
+@@ -1064,10 +1204,20 @@
+ 
+     esp_err_t ret = ESP_OK;
+     usbh_cdc_port_t *cdc_port = (usbh_cdc_port_t *) cdc_port_handle;
+-    ESP_RETURN_ON_FALSE(is_port_opened(cdc_port) == true, ESP_ERR_INVALID_ARG, TAG, "cdc_port_handle is invalid");
++    CDC_ENTER_CRITICAL();
++    bool open = is_port_opened(cdc_port) && !cdc_port->to_close;
++    bool air_direct = open && cdc_port->data.recover_bulk && !cdc_port->out_ringbuf_handle;
++    if (air_direct) atomic_fetch_add(&cdc_port->data.out_writers, 1);
++    CDC_EXIT_CRITICAL();
++    ESP_RETURN_ON_FALSE(open, ESP_ERR_INVALID_ARG, TAG, "cdc_port_handle is invalid");
+ 
+     if (xSemaphoreTake(cdc_port->data.out_mux, ticks_to_wait) != pdTRUE) {
+-        return ESP_ERR_TIMEOUT;
++        ret = ESP_ERR_TIMEOUT;
++        goto unpin;
++    }
++    if (air_direct) {
++        ret = air_write(cdc_port, buf, length, ticks_to_wait);
++        goto fail;
+     }
+ 
+     // if ringbuf is created, push data to ringbuf
+@@ -1094,6 +1244,8 @@
+     }
+ fail:
+     xSemaphoreGive(cdc_port->data.out_mux);
++unpin:
++    if (air_direct) atomic_fetch_sub(&cdc_port->data.out_writers, 1);
+     return ret;
+ }
+ 

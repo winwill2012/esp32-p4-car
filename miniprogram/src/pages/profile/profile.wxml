@@ -6,16 +6,11 @@
 
   <view class="access-panel">
     <view class="field">
-      <label class="field-label" for="server">服务器域名</label>
-      <input id="server" class="credential" type="text" value="{{server}}" maxlength="265"
-        placeholder="https://rc.example.com" placeholder-class="credential-placeholder" bindinput="onServerInput" />
-    </view>
-    <view class="field">
-      <label class="field-label" for="access">私有链接或访问密钥</label>
-      <input id="access" class="credential" type="text" password value="{{access}}" maxlength="380"
-        placeholder="{{configured ? '留空沿用当前服务器的密钥' : '粘贴完整遥控链接或输入密钥'}}"
-        placeholder-class="credential-placeholder" confirm-type="done" bindinput="onAccessInput" bindconfirm="save" />
-      <text class="field-hint">粘贴完整遥控链接可同时填充域名和密钥。</text>
+      <label class="field-label" for="server">服务器域名或遥控链接</label>
+      <input id="server" class="credential" type="text" value="{{server}}" maxlength="380"
+        placeholder="https://rc.example.com" placeholder-class="credential-placeholder"
+        confirm-type="done" bindinput="onServerInput" bindconfirm="save" />
+      <text class="field-hint">使用已在微信后台验证的 HTTPS 业务域名。</text>
     </view>
     <text wx:if="{{error}}" class="error">{{error}}</text>
   </view>

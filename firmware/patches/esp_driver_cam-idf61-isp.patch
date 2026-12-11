@@ -1,0 +1,21 @@
+diff --git a/esp_cam_ctlr_csi.c b/esp_cam_ctlr_csi.c
+--- a/esp_cam_ctlr_csi.c
++++ b/esp_cam_ctlr_csi.c
+@@ -224,7 +224,16 @@
+         .src_format = config->input_data_color_type,
+         .dst_format = config->output_data_color_type,
+     };
+-    ESP_GOTO_ON_ERROR(s_csi_ctlr_format_conversion(&(ctlr->base), &format_conv_config), err, TAG, "failed to configure format conversion");
++    // esp_video 0.5.1 configures the ISP separately for the OV5647.
++    // Keep the sensor and DMA pixel depths while bypassing the CSI converter.
++    const bool isp_converts_raw = (config->input_data_color_type == CAM_CTLR_COLOR_RAW8 ||
++                                   config->input_data_color_type == CAM_CTLR_COLOR_RAW10) &&
++                                  config->output_data_color_type == CAM_CTLR_COLOR_YUV420;
++    if (isp_converts_raw) {
++        mipi_csi_brg_ll_set_color_mode_bypass(ctlr->hal.bridge_dev, true);
++    } else {
++        ESP_GOTO_ON_ERROR(s_csi_ctlr_format_conversion(&(ctlr->base), &format_conv_config), err, TAG, "failed to configure format conversion");
++    }
+ 
+     if (config->input_8bit_swap_en) {
+         mipi_csi_brg_ll_set_8bit_swap(ctlr->hal.bridge_dev, true);

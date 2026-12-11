@@ -1,5 +1,5 @@
 set(opus_version 1.5.2)
-set(opus_cache "${CMAKE_CURRENT_LIST_DIR}/../.pio/vendor")
+set(opus_cache "${CMAKE_BINARY_DIR}/vendor")
 set(opus_root "${opus_cache}/opus-${opus_version}")
 set(opus_tar "${opus_cache}/opus-${opus_version}.tar.gz")
 set(opus_sha 9480e329e989f70d69886ded470c7f8cfe6c0667cc4196d4837ac9e668fb7404)

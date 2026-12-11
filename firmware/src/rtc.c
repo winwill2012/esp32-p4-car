@@ -15,7 +15,9 @@
 #include "esp_peer.h"
 #include "esp_peer_default.h"
 #include "esp_websocket_client.h"
+#include "audio_prompt.h"
 #include "intercom.h"
+#include "connection_voice.h"
 
 #define SIGNAL_CAPACITY 16384
 #define SESSION_ID_SIZE 36
@@ -45,26 +47,41 @@ static const char *TAG = "rtc";
 static esp_websocket_client_handle_t signaling;
 static esp_peer_handle_t peer;
 static QueueHandle_t command_queue, audio_queue, video_queue;
-static SemaphoreHandle_t video_slot, media_send_lock;
+static SemaphoreHandle_t video_slot, media_send_lock, control_lock;
+static TaskHandle_t media_sender;
 static uint8_t *video_buffer;
 static char signal_buffer[SIGNAL_CAPACITY + 1];
 static char session[SESSION_ID_SIZE + 1];
+// Only this WSS start may drive the car, and only after its peer has connected.
+static char requested_session[SESSION_ID_SIZE + 1];
+static atomic_uint peer_epoch;
 static char turn_url[128], turn_user[96], turn_key[96];
 static esp_peer_ice_server_cfg_t ice_server;
 static bool supports_audio, supports_video, supports_steering, supports_motor, supports_lights;
 static atomic_uint signaling_epoch, media_generation;
+static atomic_uint last_signal_tick;
+static atomic_bool signaling_online;
 static atomic_bool media_active, peer_failed;
+
+static void stop_controls(void)
+{
+    if (supports_steering) steering_set(0, 0);
+    if (supports_motor) motor_set(0, 0);
+    if (supports_lights) lights_reset();
+}
 
 static void set_media(bool active)
 {
     if (atomic_load(&media_active) != active) {
-        if (!active) atomic_store(&media_active, false);
+        if (!active) {
+            xSemaphoreTake(control_lock, portMAX_DELAY);
+            atomic_store(&media_active, false);
+            stop_controls();
+            xSemaphoreGive(control_lock);
+        }
         atomic_fetch_add(&media_generation, 1);
         if (supports_audio) audio_enable(active);
         if (supports_video) camera_enable(active);
-        if (!active && supports_steering) steering_set(0, 0);
-        if (!active && supports_motor) motor_set(0, 0);
-        if (!active && supports_lights) lights_reset();
         if (active) atomic_store(&media_active, true);
     }
 }
@@ -81,6 +98,7 @@ void rtc_publish_audio(const uint8_t *data, size_t size, uint32_t pts)
         xQueueReceive(audio_queue, &oldest, 0);
         xQueueSend(audio_queue, &packet, 0);
     }
+    xTaskNotifyGive(media_sender);
 }
 
 bool rtc_video_ready(void)
@@ -95,11 +113,13 @@ void rtc_publish_video(const uint8_t *data, size_t size, uint32_t pts)
     media_frame_t frame = { .pts = pts, .generation = atomic_load(&media_generation), .size = size };
     memcpy(video_buffer, data, size);
     if (xQueueSend(video_queue, &frame, 0) != pdPASS) xSemaphoreGive(video_slot);
+    else xTaskNotifyGive(media_sender);
 }
 
 static int send_signal(const char *kind, const uint8_t *payload, size_t size)
 {
-    if (!session[0] || !esp_websocket_client_is_connected(signaling)) return -1;
+    if (!session[0] || atomic_load(&peer_epoch) != atomic_load(&signaling_epoch) ||
+        !esp_websocket_client_is_connected(signaling)) return -1;
     char prefix[64];
     int prefix_size = snprintf(prefix, sizeof(prefix), "%s %s%s", kind, session, size ? "\n" : "");
     if (prefix_size < 0 || prefix_size >= sizeof(prefix) || size + prefix_size > SIGNAL_CAPACITY) return -1;
@@ -129,10 +149,12 @@ static int peer_state(esp_peer_state_t state, void *ctx)
 {
     if (state <= ESP_PEER_STATE_CONNECT_FAILED) ESP_LOGI(TAG, "Peer state %d", state);
     if (state == ESP_PEER_STATE_CONNECTED) {
+        if (atomic_load(&peer_epoch) != atomic_load(&signaling_epoch)) return 0;
         set_media(true);
         if (supports_steering || supports_lights) send_signal("steering-ready", NULL, 0);
         if (supports_motor) send_signal("motor-ready", NULL, 0);
         if (supports_lights) send_signal("lights-ready", NULL, 0);
+        if (supports_audio) send_signal("help-ready", NULL, 0);
     } else if (state == ESP_PEER_STATE_VIDEO_PLI_RECEIVED && supports_video) {
         camera_request_keyframe();
     } else if (state == ESP_PEER_STATE_DISCONNECTED || state == ESP_PEER_STATE_CONNECT_FAILED) {
@@ -145,6 +167,12 @@ static int peer_state(esp_peer_state_t state, void *ctx)
 static int peer_audio(esp_peer_audio_frame_t *frame, void *ctx)
 {
     if (supports_audio && frame->size > 0) audio_receive_opus(frame->data, frame->size);
+    return 0;
+}
+
+static int peer_remb(esp_peer_remb_report_t *report, void *ctx)
+{
+    camera_receiver_bandwidth(report->bitrate);
     return 0;
 }
 
@@ -163,6 +191,7 @@ static void close_peer(void)
 
 static int open_peer(void)
 {
+    camera_receiver_bandwidth(0);
     ice_server = (esp_peer_ice_server_cfg_t) {
         .stun_url = turn_url, .user = turn_user, .psw = turn_key,
     };
@@ -181,6 +210,7 @@ static int open_peer(void)
         .video_dir = supports_video ? ESP_PEER_MEDIA_DIR_SEND_ONLY : ESP_PEER_MEDIA_DIR_NONE,
         .no_auto_reconnect = true, .extra_cfg = &options, .extra_size = sizeof(options),
         .on_state = peer_state, .on_msg = peer_message, .on_audio_data = peer_audio,
+        .on_remb = supports_video ? peer_remb : NULL,
     };
     int result = esp_peer_open(&config, esp_peer_get_default_impl(), &peer);
     return result == ESP_PEER_ERR_NONE ? esp_peer_new_connection(peer) : result;
@@ -224,7 +254,7 @@ static void receive_drive(const char *payload, drive_control_t control)
     }
 }
 
-static void process_signal(char *text)
+static void process_signal(char *text, unsigned epoch)
 {
     char *next = text;
     const char *heading = strsep(&next, "\n");
@@ -237,6 +267,7 @@ static void process_signal(char *text)
         if (!url || !user || !key || strlen(url) >= sizeof(turn_url) ||
             strlen(user) >= sizeof(turn_user) || strlen(key) >= sizeof(turn_key)) return;
         close_peer();
+        atomic_store(&peer_epoch, epoch);
         strcpy(session, id);
         strcpy(turn_url, url);
         strcpy(turn_user, user);
@@ -253,31 +284,33 @@ static void process_signal(char *text)
             close_peer();
         }
     } else if (peer && strcmp(id, session) == 0) {
-        if (strncmp(heading, "stop ", 5) == 0) {
-            close_peer();
-        } else if (strncmp(heading, "answer ", 7) == 0 && next) {
+        if (strncmp(heading, "answer ", 7) == 0 && next) {
             esp_peer_msg_t message = { .type = ESP_PEER_MSG_TYPE_SDP, .data = (uint8_t *)next, .size = strlen(next) };
             int result = esp_peer_send_msg(peer, &message);
             if (result != ESP_PEER_ERR_NONE) atomic_store(&peer_failed, true);
-        } else if (next && atomic_load(&media_active)) {
-            if (strncmp(heading, "steer ", 6) == 0) {
-                receive_drive(next, CONTROL_STEERING);
-            } else if (strncmp(heading, "drive ", 6) == 0 && supports_motor) {
-                receive_drive(next, CONTROL_MOTOR);
-            } else if (strncmp(heading, "throttle ", 9) == 0 && supports_lights) {
-                receive_drive(next, CONTROL_REVERSE_LIGHT);
-            } else if (strncmp(heading, "headlight ", 10) == 0 && supports_lights &&
-                       (strcmp(next, "0") == 0 || strcmp(next, "1") == 0)) {
-                lights_headlight(next[0] == '1');
-                send_signal("headlight-state", (const uint8_t *)next, 1);
-            }
+        } else if (next && strncmp(heading, "headlight ", 10) == 0 && supports_lights &&
+                   (strcmp(next, "0") == 0 || strcmp(next, "1") == 0)) {
+            xSemaphoreTake(control_lock, portMAX_DELAY);
+            bool valid = atomic_load(&media_active) && epoch == atomic_load(&signaling_epoch) &&
+                         epoch == atomic_load(&peer_epoch);
+            if (valid) lights_headlight(next[0] == '1');
+            xSemaphoreGive(control_lock);
+            if (valid) send_signal("headlight-state", (const uint8_t *)next, 1);
+        } else if (!next && strncmp(heading, "request-help ", 13) == 0 && supports_audio) {
+            xSemaphoreTake(control_lock, portMAX_DELAY);
+            bool valid = atomic_load(&media_active) && epoch == atomic_load(&signaling_epoch) &&
+                         epoch == atomic_load(&peer_epoch);
+            bool queued = valid && audio_prompt_play(AUDIO_PROMPT_HELP);
+            xSemaphoreGive(control_lock);
+            if (valid) send_signal(queued ? "help-ack" : "help-unavailable", NULL, 0);
         }
     }
 }
 
 static void transfer_media(void)
 {
-    bool active = atomic_load(&media_active) && peer;
+    bool active = atomic_load(&media_active) &&
+                  atomic_load(&peer_epoch) == atomic_load(&signaling_epoch) && peer;
     unsigned generation = atomic_load(&media_generation);
     encoded_audio_t audio;
     for (unsigned i = 0; i < 4 && xQueueReceive(audio_queue, &audio, 0) == pdTRUE; ++i) {
@@ -298,28 +331,24 @@ static void transfer_media(void)
 
 static void media_send_task(void *arg)
 {
-    TickType_t wake = xTaskGetTickCount();
     while (true) {
-        xSemaphoreTake(media_send_lock, portMAX_DELAY);
-        transfer_media();
-        xSemaphoreGive(media_send_lock);
-        vTaskDelayUntil(&wake, 1);
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        do {
+            xSemaphoreTake(media_send_lock, portMAX_DELAY);
+            transfer_media();
+            xSemaphoreGive(media_send_lock);
+        } while (uxQueueMessagesWaiting(audio_queue));
     }
 }
 
 static void rtc_task(void *arg)
 {
-    unsigned current_epoch = 0;
     while (true) {
-        unsigned epoch = atomic_load(&signaling_epoch);
-        if (epoch != current_epoch) {
-            close_peer();
-            current_epoch = epoch;
-        }
+        if (peer && atomic_load(&peer_epoch) != atomic_load(&signaling_epoch)) close_peer();
         signal_message_t command;
-        while (xQueueReceive(command_queue, &command, 0) == pdTRUE) {
-            if (command.epoch == current_epoch && esp_websocket_client_is_connected(signaling)) {
-                process_signal(command.data);
+        if (xQueueReceive(command_queue, &command, peer ? 0 : portMAX_DELAY) == pdTRUE) {
+            if (command.epoch == atomic_load(&signaling_epoch) && atomic_load(&signaling_online)) {
+                process_signal(command.data, command.epoch);
             }
             free(command.data);
         }
@@ -332,17 +361,106 @@ static void rtc_task(void *arg)
     }
 }
 
+bool rtc_signaling_recent(void)
+{
+    return atomic_load(&signaling_online) &&
+           (TickType_t)(xTaskGetTickCount() - atomic_load(&last_signal_tick)) < pdMS_TO_TICKS(30000);
+}
+
+// Called with control_lock held. Stop outputs before accepting the next owner.
+static void change_control_session(const char *id)
+{
+    atomic_fetch_add(&signaling_epoch, 1);
+    if (atomic_load(&media_active)) stop_controls();
+    if (id) memcpy(requested_session, id, sizeof(requested_session));
+    else requested_session[0] = '\0';
+}
+
+// The peer task can wait on ICE/DTLS. Dispatch movement from the WSS task
+// to the actuator mailboxes in wire order. Only slow signaling goes on the queue.
+static bool route_signal(const char *kind, const char *id, const char *payload)
+{
+    if (!atomic_load(&signaling_online)) return false;
+    if (strcmp(kind, "start") == 0 && payload) {
+        change_control_session(id);
+        return true;
+    }
+    if (strcmp(id, requested_session) != 0) return false;
+    if (!payload) {
+        if (strcmp(kind, "stop") == 0) change_control_session(NULL);
+        return strcmp(kind, "request-help") == 0 && supports_audio && atomic_load(&media_active) &&
+               atomic_load(&peer_epoch) == atomic_load(&signaling_epoch);
+    }
+    if (strcmp(kind, "answer") == 0 || strcmp(kind, "headlight") == 0) return true;
+    if (!atomic_load(&media_active) || atomic_load(&peer_epoch) != atomic_load(&signaling_epoch)) return false;
+    if (strcmp(kind, "steer") == 0) receive_drive(payload, CONTROL_STEERING);
+    else if (strcmp(kind, "drive") == 0 && supports_motor) receive_drive(payload, CONTROL_MOTOR);
+    else if (strcmp(kind, "throttle") == 0 && supports_lights) receive_drive(payload, CONTROL_REVERSE_LIGHT);
+    return false;
+}
+
+static void dispatch_signal(char *text)
+{
+    char *space = strchr(text, ' ');
+    if (!space) return;
+    char *id = space + 1;
+    char *newline = strchr(id, '\n');
+    size_t id_len = newline ? (size_t)(newline - id) : strlen(id);
+    if (id_len != SESSION_ID_SIZE) return;
+    *space = '\0';
+    if (newline) *newline = '\0';
+    const char *payload = newline ? newline + 1 : NULL;
+    xSemaphoreTake(control_lock, portMAX_DELAY);
+    bool queue = route_signal(text, id, payload);
+    unsigned epoch = atomic_load(&signaling_epoch);
+    xSemaphoreGive(control_lock);
+    if (!queue) return;
+    if (strcmp(text, "start") == 0) {
+        // A new start supersedes all queued messages from the previous peer.
+        signal_message_t obsolete;
+        while (xQueueReceive(command_queue, &obsolete, 0) == pdTRUE) free(obsolete.data);
+    }
+    *space = ' ';
+    if (newline) *newline = '\n';
+    signal_message_t message = { .data = strdup(text), .epoch = epoch };
+    if (!message.data || xQueueSend(command_queue, &message, 0) != pdPASS) {
+        free(message.data);
+        ESP_LOGW(TAG, "WebRTC signaling queue could not accept message");
+    }
+}
+
 static void signaling_event(void *arg, esp_event_base_t base, int32_t event, void *data)
 {
     if (event == WEBSOCKET_EVENT_CONNECTED) {
+        atomic_store(&last_signal_tick, xTaskGetTickCount());
+        atomic_store(&signaling_online, true);
         ESP_LOGI(TAG, "WebRTC signaling connected");
+        connection_voice_server(true);
         return;
     }
     if (event == WEBSOCKET_EVENT_DISCONNECTED || event == WEBSOCKET_EVENT_CLOSED || event == WEBSOCKET_EVENT_ERROR) {
-        atomic_fetch_add(&signaling_epoch, 1);
+        xSemaphoreTake(control_lock, portMAX_DELAY);
+        bool was_online = atomic_exchange(&signaling_online, false);
+        if (was_online) change_control_session(NULL);
+        xSemaphoreGive(control_lock);
+        if (was_online) {
+            ESP_LOGW(TAG, "WebRTC signaling disconnected (event %d)", (int)event);
+            connection_voice_server(false);
+        }
+        // The client sets the final error type after its initial ERROR callback.
+        if (event != WEBSOCKET_EVENT_ERROR && data) {
+            const esp_websocket_event_data_t *ws = data;
+            bool transport_error = ws->error_handle.error_type == WEBSOCKET_ERROR_TYPE_TCP_TRANSPORT;
+            ESP_LOGW(TAG, "WebSocket end: type=%d socket=%d tls=%d http=%d close=%d",
+                     (int)ws->error_handle.error_type,
+                     transport_error ? ws->error_handle.esp_transport_sock_errno : 0,
+                     transport_error ? (int)ws->error_handle.esp_tls_last_esp_err : 0,
+                     ws->error_handle.esp_ws_handshake_status_code, ws->close_status_code);
+        }
         return;
     }
     if (event != WEBSOCKET_EVENT_DATA) return;
+    atomic_store(&last_signal_tick, xTaskGetTickCount());
     const esp_websocket_event_data_t *part = data;
     if (part->op_code != 1 || part->payload_len <= 0 || part->payload_len > SIGNAL_CAPACITY ||
         part->data_len <= 0 || part->payload_offset < 0 ||
@@ -350,8 +468,7 @@ static void signaling_event(void *arg, esp_event_base_t base, int32_t event, voi
     memcpy(signal_buffer + part->payload_offset, part->data_ptr, part->data_len);
     if (part->payload_offset + part->data_len == part->payload_len) {
         signal_buffer[part->payload_len] = '\0';
-        signal_message_t complete = { .data = strdup(signal_buffer), .epoch = atomic_load(&signaling_epoch) };
-        if (complete.data && xQueueSend(command_queue, &complete, 0) != pdPASS) free(complete.data);
+        dispatch_signal(signal_buffer);
     }
 }
 
@@ -368,20 +485,22 @@ esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio
     video_queue = xQueueCreate(1, sizeof(media_frame_t));
     video_slot = xSemaphoreCreateBinary();
     media_send_lock = xSemaphoreCreateMutex();
+    control_lock = xSemaphoreCreateMutex();
     video_buffer = heap_caps_malloc(VIDEO_PACKET_CAPACITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!command_queue || !audio_queue || !video_queue || !video_slot || !media_send_lock || !video_buffer) {
+    if (!command_queue || !audio_queue || !video_queue || !video_slot ||
+        !media_send_lock || !control_lock || !video_buffer) {
         return ESP_ERR_NO_MEM;
     }
     xSemaphoreGive(video_slot);
     const esp_websocket_client_config_t config = {
         .uri = uri, .headers = headers, .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = SIGNAL_CAPACITY, .task_stack = 6144, .network_timeout_ms = 4000,
-        .reconnect_timeout_ms = 2000,
+        .enable_close_reconnect = true, .reconnect_timeout_ms = 2000, .pingpong_timeout_sec = 30,
     };
     signaling = esp_websocket_client_init(&config);
     if (!signaling) return ESP_ERR_NO_MEM;
     ESP_ERROR_CHECK(esp_websocket_register_events(signaling, WEBSOCKET_EVENT_ANY, signaling_event, NULL));
-    if (xTaskCreateWithCaps(media_send_task, "rtc_send", 16384, NULL, 7, NULL,
+    if (xTaskCreateWithCaps(media_send_task, "rtc_send", 16384, NULL, 7, &media_sender,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) return ESP_ERR_NO_MEM;
     if (xTaskCreateWithCaps(rtc_task, "rtc", 98304, NULL, 6, NULL,
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) return ESP_ERR_NO_MEM;

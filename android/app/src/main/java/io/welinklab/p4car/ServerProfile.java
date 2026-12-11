@@ -54,6 +54,8 @@ final class ServerProfile {
 
     String carsUrl() { return origin() + CONTROL_PATH + "cars"; }
 
+    String environmentUrl() { return origin() + CONTROL_PATH + "environment"; }
+
     String signalUrl() {
         return "wss://" + ip + CONTROL_PATH + "browser"
                 + (DEFAULT_CAR.equals(carId) ? "" : "?car=" + carId);

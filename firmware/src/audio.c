@@ -14,6 +14,7 @@
 #include "esp_codec_dev_defaults.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "audio_prompt.h"
 #include "intercom.h"
 #include "opus.h"
 
@@ -53,6 +54,36 @@ static OpusDecoder *opus_decoder;
 static aec_handle_t *echo_canceller;
 static size_t aec_samples;
 static DRAM_ATTR dma_audio_t mic_dma, speaker_dma;
+static QueueHandle_t prompts, help_prompts;
+
+// Embedded mono PCM, little-endian signed 16-bit at 16 kHz.
+extern const uint8_t boot_start[] asm("_binary_voice_boot_pcm_start"), boot_end[] asm("_binary_voice_boot_pcm_end");
+extern const uint8_t net_start[] asm("_binary_voice_network_up_pcm_start"), net_end[] asm("_binary_voice_network_up_pcm_end");
+extern const uint8_t server_start[] asm("_binary_voice_server_up_pcm_start"), server_end[] asm("_binary_voice_server_up_pcm_end");
+extern const uint8_t lost_start[] asm("_binary_voice_disconnected_pcm_start"), lost_end[] asm("_binary_voice_disconnected_pcm_end");
+extern const uint8_t help_start[] asm("_binary_voice_help_pcm_start"), help_end[] asm("_binary_voice_help_pcm_end");
+typedef struct {
+    const uint8_t *next;
+    const uint8_t *end;
+} prompt_clip_t;
+static const prompt_clip_t clips[] = {
+    [AUDIO_PROMPT_BOOT] = {boot_start, boot_end},
+    [AUDIO_PROMPT_NETWORK_UP] = {net_start, net_end},
+    [AUDIO_PROMPT_SERVER_UP] = {server_start, server_end},
+    [AUDIO_PROMPT_DISCONNECTED] = {lost_start, lost_end},
+    [AUDIO_PROMPT_HELP] = {help_start, help_end},
+};
+_Static_assert(SAMPLE_RATE == 16000, "Connection prompts are recorded at 16 kHz");
+
+bool audio_prompt_play(audio_prompt_t prompt)
+{
+    if (!prompts || !help_prompts || (unsigned)prompt >= sizeof(clips) / sizeof(clips[0])) return false;
+    if (prompt == AUDIO_PROMPT_HELP) return xQueueSend(help_prompts, &prompt, 0) == pdPASS;
+    if (xQueueSend(prompts, &prompt, 0) == pdPASS) return true;
+    // Rapid link changes can outpace speech. Keep the newest network status.
+    xQueueReset(prompts);
+    return xQueueSend(prompts, &prompt, 0) == pdPASS;
+}
 
 static void notify_audio_tick(void *arg)
 {
@@ -154,7 +185,9 @@ esp_err_t audio_setup(i2c_master_bus_handle_t bus)
     ESP_RETURN_ON_FALSE(opus_decoder, ESP_FAIL, TAG, "Open speaker Opus decoder: %d", opus_error);
     playback = xQueueCreate(5, sizeof(audio_packet_t));
     uplink = xQueueCreate(6, sizeof(uplink_audio_t));
-    ESP_RETURN_ON_FALSE(playback && uplink, ESP_ERR_NO_MEM, TAG, "Allocate audio queues");
+    prompts = xQueueCreate(4, sizeof(audio_prompt_t));
+    help_prompts = xQueueCreate(1, sizeof(audio_prompt_t));
+    ESP_RETURN_ON_FALSE(playback && uplink && prompts && help_prompts, ESP_ERR_NO_MEM, TAG, "Allocate audio queues");
     const esp_timer_create_args_t timer = {
         .callback = notify_audio_tick, .name = "opus_pacing", .skip_unhandled_events = true,
     };
@@ -306,14 +339,27 @@ static void playback_task(void *arg)
 {
     audio_packet_t mono;
     int16_t stereo[AUDIO_SAMPLES * 2];
+    prompt_clip_t clip = {0};
     while (true) {
-        if (xQueueReceive(playback, &mono, pdMS_TO_TICKS(18)) == pdPASS && atomic_load(&enabled)) {
-            for (size_t i = 0; i < AUDIO_SAMPLES; ++i) {
-                stereo[i * 2] = mono.samples[i];
-                stereo[i * 2 + 1] = mono.samples[i];
+        audio_prompt_t prompt;
+        if (clip.next == clip.end && (xQueueReceive(help_prompts, &prompt, 0) == pdPASS ||
+                                     xQueueReceive(prompts, &prompt, 0) == pdPASS)) {
+            clip = clips[prompt];
+            ESP_LOGI(TAG, "Playing connection prompt %d", (int)prompt);
+        }
+        TickType_t wait = clip.next == clip.end ? pdMS_TO_TICKS(18) : 0;
+        bool talk = xQueueReceive(playback, &mono, wait) == pdPASS && atomic_load(&enabled);
+        for (size_t i = 0; i < AUDIO_SAMPLES; ++i) {
+            int sample = talk ? mono.samples[i] : 0;
+            if (clip.next != clip.end) {
+                int16_t voice;
+                memcpy(&voice, clip.next, sizeof(voice));
+                clip.next += sizeof(voice);
+                // The assets peak below 13000. Leave headroom for live talk
+                // while including both signals in the actual speaker DMA reference.
+                sample = talk ? (sample * 3 / 4 + voice / 2) : voice;
             }
-        } else {
-            memset(stereo, 0, sizeof(stereo));
+            stereo[i * 2] = stereo[i * 2 + 1] = (int16_t)sample;
         }
         size_t length;
         i2s_channel_write(transmit, stereo, sizeof(stereo), &length, 100);

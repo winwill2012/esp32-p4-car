@@ -3,6 +3,7 @@
 !package.json
 !package-lock.json
 !webrtc.mjs
+!environment.mjs
 !web/
 !web/rtc-index.html
 !web/rtc.js
