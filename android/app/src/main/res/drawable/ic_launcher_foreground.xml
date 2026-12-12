@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Leave space below the wheels for round launcher masks. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="23%" android:insetRight="23%"
+    android:insetTop="20%" android:insetBottom="26%">
+    <bitmap android:src="@drawable/wl_car" android:gravity="fill"
+        android:filter="true" android:mipMap="true" />
+</inset>

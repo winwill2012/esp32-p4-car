@@ -556,7 +556,7 @@ function connect() {
     const message = JSON.parse(data);
     if (message.type === 'offline') {
       closeCall();
-      screen('开发板离线', '正在等待开发板上线。');
+      screen('小车离线', '正在等待小车上线。');
     } else if (message.type === 'ready') {
       clearTimeout(retry);
       begin(message);

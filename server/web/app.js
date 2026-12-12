@@ -34,9 +34,9 @@ function openVideo() {
   socket.onmessage = async ({ data }) => {
     if (data === 'offline') {
       clearTimeout(frameTimer);
-      videoStatus('开发板离线', '正在等待开发板上线。');
+      videoStatus('小车离线', '正在等待小车上线。');
     } else if (data === 'online') {
-      if (video.hidden) videoStatus('开发板已连接', '正在等待摄像头画面…');
+      if (video.hidden) videoStatus('小车已连接', '正在等待摄像头画面…');
     } else if (data instanceof ArrayBuffer && !rendering) {
       rendering = true;
       const url = URL.createObjectURL(new Blob([data], { type: 'image/jpeg' }));
@@ -76,7 +76,7 @@ function openAudio() {
   socket.onmessage = ({ data }) => {
     if (socket !== audioSocket) return;
     if (typeof data === 'string') {
-      audioStatus.textContent = data === 'online' ? '语音已连接。' : '正在等待开发板语音上线。';
+      audioStatus.textContent = data === 'online' ? '语音已连接。' : '正在等待小车语音上线。';
     } else if (bridge) {
       bridge.port.postMessage({ pcm: data }, [data]);
     }

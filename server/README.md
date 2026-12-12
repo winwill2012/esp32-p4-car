@@ -23,7 +23,7 @@ bash setup.sh 你的公网IPv4
 | `setup-output/android-link.txt` | 在 Android App 的「设置」粘贴并保存。也可手动填写公网 IP |
 | `setup-output/config.local.h` | 复制到 `firmware/src/config.local.h`，按[板型和 ESP-IDF 版本](../firmware/README.md)编译烧录 |
 
-控制端可打开网页或在 App 中填写 IP。默认在同一次 ICE 协商中探测直连和 TURN 中继，可在 App 中选择仅直连。每辆小车同一时间允许一个控制会话。设备端用 `DEVICE_KEY` 鉴权，控制网页和 App 的观看会话没有用户级登录。请仅向有权限遥控车辆的网络或用户开放控制入口。开启环境探测后，同一入口也能发起会计费的分析请求。
+控制端可打开网页或在 App 中填写 IP。默认固件先走 TURN 中继，可在 App 中选择仅直连。每辆小车同一时间允许一个控制会话。设备端用 `DEVICE_KEY` 鉴权，控制网页和 App 的观看会话没有用户级登录。请仅向有权限遥控车辆的网络或用户开放控制入口。开启环境探测后，同一入口也能发起会计费的分析请求。
 
 ### 启用环境探测
 
@@ -81,6 +81,8 @@ npm install --omit=dev
 3. 放行 HTTPS 的 TCP 443，以及 TURN 的 UDP 3478。需要 TURN 的 TCP 备用链路时同时放行 TCP 3478。再放行与 coturn `min-port` 和 `max-port` 一致的 UDP 中继端口范围，本项目联调使用 49180–49219。
 4. 手机访问 `https://rc.example.com/p4-intercom/rtc/`，把示例域名换成自己的服务端地址。点击声音和麦克风按钮分别开启收听与说话。
 
-默认在同一次 ICE 协商中检查直连和 TURN 中继。H5 按实际采用的路径标记 P2P 或 TURN。在 Android App「设置」开启「仅 P2P 直连」，或在 H5 地址末尾追加 `#ice=direct`，即可禁止使用 TURN。直连时服务器继续承担网页、信令及 STUN 探测。
+默认固件优先使用 TURN，失败后同时检查直连和中继。H5 按实际采用的路径标记 P2P 或 TURN。在 Android App「设置」开启「仅 P2P 直连」，或在 H5 地址末尾追加 `#ice=direct`，即可禁止使用 TURN。直连时服务器继续承担网页、信令及 STUN 探测。
+
+Compose 配置预留 40 个 UDP 中继端口，总分配上限为 32，每个临时用户名最多分配 4 个。一次观看可能使用多个分配。排查连续重连时无法出图的问题，可以核对 coturn 的分配数量和配额。测试时用「结束通讯」释放连接，强制终止 App 可能让旧的 UDP 分配在服务器上保留到过期。
 
 `relay.mjs` 和 `nginx.conf` 保留了早期网页转发方案。当前固件和 H5 使用 WebRTC 的部署配置。

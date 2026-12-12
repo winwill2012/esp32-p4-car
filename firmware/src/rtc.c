@@ -62,6 +62,7 @@ static atomic_uint signaling_epoch, media_generation;
 static atomic_uint last_signal_tick;
 static atomic_bool signaling_online;
 static atomic_bool media_active, peer_failed;
+static atomic_bool relay_attempt_pending;
 
 static void stop_controls(void)
 {
@@ -150,6 +151,7 @@ static int peer_state(esp_peer_state_t state, void *ctx)
     if (state <= ESP_PEER_STATE_CONNECT_FAILED) ESP_LOGI(TAG, "Peer state %d", state);
     if (state == ESP_PEER_STATE_CONNECTED) {
         if (atomic_load(&peer_epoch) != atomic_load(&signaling_epoch)) return 0;
+        atomic_store(&relay_attempt_pending, false);
         set_media(true);
         if (supports_steering || supports_lights) send_signal("steering-ready", NULL, 0);
         if (supports_motor) send_signal("motor-ready", NULL, 0);
@@ -195,12 +197,20 @@ static int open_peer(void)
     ice_server = (esp_peer_ice_server_cfg_t) {
         .stun_url = turn_url, .user = turn_user, .psw = turn_key,
     };
+    // A direct-only session supplies a stun: URL. An unsuccessful fast attempt
+    // must give the next peer all candidates, including the direct paths.
+    bool fast_relay = P4_TURN_FIRST && strncmp(turn_url, "turn:", 5) == 0 &&
+                      !atomic_load(&relay_attempt_pending);
+    atomic_store(&relay_attempt_pending, fast_relay);
+    ESP_LOGI(TAG, "ICE pairing: %s", fast_relay ? "TURN first" : "all candidates");
     esp_peer_default_cfg_t options = {
-        .agent_recv_timeout = 500, .keep_role = true, .alive_binding_retries = 3,
+        // Keep the original receive window for direct connections and fallback attempts.
+        .agent_recv_timeout = fast_relay ? 150 : 500, .keep_role = true, .alive_binding_retries = 3,
     };
     esp_peer_cfg_t config = {
         .server_lists = &ice_server, .server_num = 1,
-        .role = ESP_PEER_ROLE_CONTROLLING, .ice_trans_policy = ESP_PEER_ICE_TRANS_POLICY_ALL,
+        .role = ESP_PEER_ROLE_CONTROLLING,
+        .ice_trans_policy = fast_relay ? ESP_PEER_ICE_TRANS_POLICY_RELAY : ESP_PEER_ICE_TRANS_POLICY_ALL,
         .audio_info = { .codec = ESP_PEER_AUDIO_CODEC_OPUS, .sample_rate = 48000, .channel = 2 },
         .video_info = {
             .codec = ESP_PEER_VIDEO_CODEC_H264, .width = camera_width(),

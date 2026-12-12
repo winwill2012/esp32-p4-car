@@ -15,6 +15,7 @@ else()
 endif()
 
 set(IDF_TARGET esp32p4)
+option(P4_TURN_FIRST "Try TURN first on cellular links, then fall back to all ICE candidates" ON)
 set(P4_BOARD "v3.2" CACHE STRING "Waiken CB board revision")
 set_property(CACHE P4_BOARD PROPERTY STRINGS v3.2 v1.2)
 if(P4_BOARD STREQUAL "v3.2")

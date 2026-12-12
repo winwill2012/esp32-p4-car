@@ -146,6 +146,26 @@ esp_err_t __wrap_esp_isp_new_processor(const esp_isp_processor_cfg_t *config, is
     esp_err_t error = esp_isp_bf_configure(*processor, &denoise);
     if (error == ESP_OK) error = esp_isp_bf_enable(*processor);
     if (error != ESP_OK) ESP_LOGW(TAG, "Could not enable OV5647 Bayer noise filter: %s", esp_err_to_name(error));
+
+    if (tuned.output_data_color_type == ISP_COLOR_YUV420) {
+        // Espressif's OV5647 tuning emphasizes medium detail and ignores weak edges.
+        // The P4 coefficients have five fractional bits.
+        const esp_isp_sharpen_config_t sharpen = {
+            .h_freq_coeff = { .decimal = 13 }, // About 0.425.
+            .m_freq_coeff = { .decimal = 20 }, // 0.625.
+            .h_thresh = 56,
+            .l_thresh = 10,
+            .padding_mode = ISP_SHARPEN_EDGE_PADDING_MODE_SRND_DATA,
+            .sharpen_template = {{1, 2, 1}, {2, 2, 2}, {1, 2, 1}},
+        };
+        error = esp_isp_sharpen_configure(*processor, &sharpen);
+        if (error == ESP_OK) error = esp_isp_sharpen_enable(*processor);
+        if (error == ESP_OK) {
+            ESP_LOGI(TAG, "OV5647 ISP edge enhancement enabled");
+        } else {
+            ESP_LOGW(TAG, "Could not enable OV5647 edge enhancement: %s", esp_err_to_name(error));
+        }
+    }
     return ESP_OK;
 }
 

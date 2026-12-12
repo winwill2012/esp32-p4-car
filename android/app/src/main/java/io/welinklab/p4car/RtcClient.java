@@ -70,7 +70,9 @@ final class RtcClient {
     private static final int DIRECT_OFFER_TIMEOUT = 6500;
     private static final int RELAY_OFFER_TIMEOUT = 18000;
     private static final int ICE_GATHER_TIMEOUT = 6500;
-    private static final int ICE_GRACE = 250;
+    private static final int EMPTY_CANDIDATE_GRACE_MS = 400;
+    private static final int DIRECT_CANDIDATE_GRACE_MS = 120;
+    private static final int FIRST_ICE_CHECK_MS = 6000;
     private static final int RECOVERY_CHECK_MS = 4500;
     private static final int MIC_START_TIMEOUT = 3500;
     private static final int HELP_ACK_TIMEOUT = 4500;
@@ -93,6 +95,7 @@ final class RtcClient {
     private Call call;
     private Runnable sessionRetry;
     private boolean socketOpen;
+    private long socketStartedAt;
     private boolean relayOnlyRetry;
     private boolean foreground;
     private boolean standard;
@@ -103,9 +106,12 @@ final class RtcClient {
     private int previousAudioMode;
     private boolean previousSpeakerphone;
 
-    RtcClient(Context context, NativeVideoView video, Listener listener) {
+    RtcClient(Context context, NativeVideoView video, ServerProfile initial, Listener listener) {
         this.video = video;
         this.listener = listener;
+        // Socket callbacks are queued on main, so TLS can run while we initialize WebRTC here.
+        profile = initial;
+        openSocket();
         Context app = context.getApplicationContext();
         audioManager = app.getSystemService(AudioManager.class);
         if (!webrtcInitialized) {
@@ -120,6 +126,8 @@ final class RtcClient {
                 .setUseHardwareNoiseSuppressor(JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported())
                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setPlaybackSamplesReadyCallback(samples -> RecordingAudio.onPlayout(
+                        samples.getData(), samples.getSampleRate(), samples.getChannelCount()))
                 .setAudioBufferCallback((buffer, format, channels, sampleRate, bytes, timestamp) ->
                         onAudioBuffer(bytes, buffer.capacity(), timestamp))
                 .setAudioRecordErrorCallback(new JavaAudioDeviceModule.AudioRecordErrorCallback() {
@@ -144,10 +152,19 @@ final class RtcClient {
         openSocket();
     }
 
-    void reconnect() {
+    void retryFromPreview() {
+        // Repeated taps on the loading animation must not discard an in-flight handshake.
+        long now = SystemClock.elapsedRealtime();
+        if (sessionRetry != null || (call != null && now - call.startedAt < FIRST_ICE_CHECK_MS)) return;
+        if (socket != null && !socketOpen && now - socketStartedAt < FIRST_ICE_CHECK_MS) return;
+        reconnect();
+    }
+
+    private void reconnect() {
         ServerProfile next = profile;
         disconnect();
-        if (next != null) connect(next);
+        profile = next;
+        openSocket();
     }
 
     void endCommunication() {
@@ -157,6 +174,7 @@ final class RtcClient {
 
     private void openSocket() {
         if (profile == null) return;
+        socketStartedAt = SystemClock.elapsedRealtime();
         relayOnlyRetry = false;
         listener.connection("正在连接服务器", Connection.CONNECTING);
         Request request = new Request.Builder().url(profile.signalUrl())
@@ -213,7 +231,7 @@ final class RtcClient {
             cancelSessionRetry();
             closeCall();
             relayOnlyRetry = false;
-            listener.connection("开发板离线，等待上线", Connection.IDLE);
+            listener.connection("小车离线", Connection.IDLE);
             return;
         }
         if ("ready".equals(type)) {
@@ -283,10 +301,21 @@ final class RtcClient {
         PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(candidates);
         config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
         config.bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE;
+        // Android may report no interfaces while the network monitor starts. In that case
+        // let STUN/TURN use the system's default route instead of returning an empty SDP.
+        config.enableIceGatheringOnAnyAddressPorts = true;
+        // The P4 accepts UDP ICE candidates. This still allows TURN over TCP to the server.
+        config.tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED;
         config.iceTransportsType = !direct && relayOnlyRetry
                 ? PeerConnection.IceTransportsType.RELAY : PeerConnection.IceTransportsType.ALL;
-        Call active = new Call(message.optString("id"), direct);
+        Call active = new Call(message.optString("id"), direct, config);
         call = active;
+        listener.connection("正在连接小车", Connection.CONNECTING);
+        if (!send(object("type", "start", "id", active.id, "mode", direct ? "direct" : "relay",
+                "quality", standard ? "sd" : "hd"))) {
+            reconnect();
+            return;
+        }
         active.peer = factory.createPeerConnection(config, new PeerEvents(active));
         if (active.peer == null) {
             restart(active, true);
@@ -294,9 +323,6 @@ final class RtcClient {
         }
         active.peer.setAudioRecording(false);
         active.peer.setAudioPlayout(false);
-        listener.connection("正在连接小车", Connection.CONNECTING);
-        send(object("type", "start", "id", active.id, "mode", direct ? "direct" : "relay",
-                "quality", standard ? "sd" : "hd"));
         main.postDelayed(active.watchdog, direct ? DIRECT_OFFER_TIMEOUT : RELAY_OFFER_TIMEOUT);
     }
 
@@ -324,6 +350,17 @@ final class RtcClient {
         if (active.answering || !sdp.startsWith("v=0")) return;
         active.answering = true;
         logTiming(active, "offer");
+        // Match a relay-only P4 offer before gathering. Private host candidates cannot
+        // be reached through coturn and can cause the board to reject the pair.
+        if (!active.direct && !relayOnlyRetry && sdp.contains(" typ relay")
+                && !sdp.contains(" typ host") && !sdp.contains(" typ srflx")) {
+            active.config.iceTransportsType = PeerConnection.IceTransportsType.RELAY;
+            active.relayOffer = active.peer.setConfiguration(active.config);
+        }
+        // The P4 finishes ICE later than the phone on TURN. Let it initiate DTLS when ready
+        // so its first packet reaches a listening peer. Keep the default role for retries.
+        active.passiveDtls = !active.direct && !relayOnlyRetry && sdp.contains("a=setup:actpass")
+                && !sdp.contains("a=setup:active") && !sdp.contains("a=setup:passive");
         active.peer.setRemoteDescription(new AnswerObserver(active) {
             @Override public void onSetSuccess() { main.post(() -> prepareAnswer(active)); }
         }, new SessionDescription(SessionDescription.Type.OFFER, sdp));
@@ -343,9 +380,14 @@ final class RtcClient {
         active.peer.createAnswer(new AnswerObserver(active) {
             @Override public void onCreateSuccess(SessionDescription description) {
                 main.post(() -> {
-                    if (call == active) active.peer.setLocalDescription(new AnswerObserver(active) {
+                    if (call != active) return;
+                    SessionDescription answer = active.passiveDtls
+                            ? new SessionDescription(description.type,
+                                    description.description.replace("a=setup:active", "a=setup:passive"))
+                            : description;
+                    active.peer.setLocalDescription(new AnswerObserver(active) {
                         @Override public void onSetSuccess() { main.post(() -> answerSet(active)); }
-                    }, description);
+                    }, answer);
                 });
             }
         }, new MediaConstraints());
@@ -361,33 +403,67 @@ final class RtcClient {
 
     private void gather(Call active) {
         if (call != active || !active.localSet || active.answerSent) return;
+        SessionDescription local = active.peer.getLocalDescription();
+        if (local == null) return;
         if (active.peer.iceGatheringState() == PeerConnection.IceGatheringState.COMPLETE) {
-            sendAnswer(active);
+            if (local.description.contains("a=candidate:")) sendAnswer(active);
+            else scheduleAnswer(active, EMPTY_CANDIDATE_GRACE_MS);
             return;
         }
-        SessionDescription local = active.peer.getLocalDescription();
-        // The device accepts our candidates in one SDP. Include later TURN candidates on a fallback attempt.
-        if (!relayOnlyRetry && !active.graceScheduled && local != null && local.description.contains(active.direct ? " typ srflx" : " typ relay")) {
-            active.graceScheduled = true;
-            main.postDelayed(active.iceDeadline, ICE_GRACE);
+        // The P4 takes one answer, without trickle. Wait for all transports on a TURN-only retry.
+        if (relayOnlyRetry) return;
+        boolean mapped = local.description.contains(" typ srflx");
+        boolean relayed = local.description.contains(" typ relay");
+        if (active.direct ? mapped : relayed && (mapped || active.relayOffer)) {
+            sendAnswer(active);
+        } else if (relayed) {
+            // UDP/STUN may be blocked. Give a direct candidate a short chance to join the answer.
+            scheduleAnswer(active, DIRECT_CANDIDATE_GRACE_MS);
         }
+    }
+
+    private void scheduleAnswer(Call active, int graceMs) {
+        if (active.graceScheduled) return;
+        active.graceScheduled = true;
+        main.postDelayed(active.iceDeadline, graceMs);
     }
 
     private void sendAnswer(Call active) {
         if (call != active || active.answerSent) return;
         SessionDescription local = active.peer.getLocalDescription();
-        if (local == null) { restart(active, true); return; }
+        if (local == null || !local.description.contains("a=candidate:")) {
+            // With no candidates the board cannot connect. Retry without spending the ICE watchdog.
+            logTiming(active, "no ICE candidates");
+            restart(active, true);
+            return;
+        }
         active.answerSent = true;
         main.removeCallbacks(active.iceDeadline);
-        send(object("type", "answer", "id", active.id, "sdp", local.description));
+        if (!send(object("type", "answer", "id", active.id, "sdp", local.description))) {
+            reconnect();
+            return;
+        }
         logTiming(active, "answer");
-        if (!active.connected) main.postDelayed(active.watchdog, active.direct ? 7500 : 14000);
+        if (!active.connected) {
+            main.postDelayed(active.watchdog, active.direct ? 7500 : 14000);
+            if (!active.direct && !relayOnlyRetry) main.postDelayed(active.iceCheck, FIRST_ICE_CHECK_MS);
+        }
+    }
+
+    private void checkInitialIce(Call active) {
+        if (call != active || active.connected) return;
+        // Keep the full DTLS window once a path works. Only accelerate an unresponsive first attempt.
+        PeerConnection.IceConnectionState state = active.peer.iceConnectionState();
+        if (state == PeerConnection.IceConnectionState.NEW || state == PeerConnection.IceConnectionState.CHECKING) {
+            restart(active, true);
+        }
     }
 
     private void peerState(Call active, PeerConnection.PeerConnectionState state) {
         if (call != active) return;
         if (state == PeerConnection.PeerConnectionState.CONNECTED) {
             active.connected = true;
+            main.removeCallbacks(active.iceCheck);
             main.removeCallbacks(active.watchdog);
             main.removeCallbacks(active.recoveryCheck);
             active.interruption++;
@@ -400,6 +476,7 @@ final class RtcClient {
             updateHelp();
             updateAudio();
         } else if (state == PeerConnection.PeerConnectionState.DISCONNECTED) {
+            main.removeCallbacks(active.iceCheck);
             neutral(active);
             active.connected = false;
             listener.steering(false);
@@ -560,13 +637,20 @@ final class RtcClient {
     private void restart(Call active, boolean fallback) {
         if (call != active) return;
         // If TURN-only failed, restore all candidate types on the next attempt.
-        relayOnlyRetry = fallback && active.answerSent && !active.direct && !relayOnlyRetry;
+        relayOnlyRetry = fallback && (active.localSet || active.passiveDtls)
+                && !active.direct && !active.relayOffer && !relayOnlyRetry;
         String id = active.id;
         closeCall();
         listener.connection("正在重新建立连接", Connection.CONNECTING);
         cancelSessionRetry();
-        sessionRetry = () -> send(object("type", "restart", "id", id));
-        main.postDelayed(sessionRetry, fallback && profile.directOnly ? 2500 : 180);
+        sessionRetry = () -> {
+            sessionRetry = null;
+            if (!send(object("type", "restart", "id", id))) reconnect();
+        };
+        // A user-requested quality change can reuse signaling immediately.
+        if (!fallback) main.post(sessionRetry);
+        else if (profile.directOnly) main.postDelayed(sessionRetry, 2500);
+        else main.postDelayed(sessionRetry, active.answerSent ? 180 : 1000);
     }
 
     private void cancelSessionRetry() {
@@ -735,6 +819,7 @@ final class RtcClient {
             call = null;
             finishHelp(previous, "连接已结束，未收到小车确认。");
             main.removeCallbacks(previous.watchdog);
+            main.removeCallbacks(previous.iceCheck);
             main.removeCallbacks(previous.recoveryCheck);
             main.removeCallbacks(previous.iceDeadline);
             main.removeCallbacks(previous.headlightTimeout);
@@ -774,9 +859,11 @@ final class RtcClient {
     private final class Call {
         final String id;
         final boolean direct;
+        final PeerConnection.RTCConfiguration config;
         final long startedAt = SystemClock.elapsedRealtime();
         final List<IceCandidate> remoteCandidates = new ArrayList<>();
         final Runnable watchdog = () -> restart(this, true);
+        final Runnable iceCheck = () -> checkInitialIce(this);
         final Runnable recoveryCheck = () -> checkInterruptedMedia(this);
         final Runnable iceDeadline = () -> sendAnswer(this);
         final Runnable headlightTimeout = () -> {
@@ -792,10 +879,14 @@ final class RtcClient {
         String route;
         int interruption;
         long recoveryBytes;
-        boolean answering, remoteSet, localSet, graceScheduled, answerSent, connected, steering;
+        boolean answering, passiveDtls, relayOffer, remoteSet, localSet, graceScheduled, answerSent, connected, steering;
         boolean motor, lights, headlight, headlightPending, supportsHelp, helpPending;
 
-        Call(String id, boolean direct) { this.id = id; this.direct = direct; }
+        Call(String id, boolean direct, PeerConnection.RTCConfiguration config) {
+            this.id = id;
+            this.direct = direct;
+            this.config = config;
+        }
     }
 
     private class AnswerObserver implements SdpObserver {

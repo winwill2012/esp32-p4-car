@@ -23,6 +23,7 @@ import android.os.Bundle;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
@@ -35,8 +36,6 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -72,14 +71,15 @@ public final class MainActivity extends Activity {
     private LinearLayout toolbar;
     private LinearLayout navigation;
     private NativeControlView drive;
-    private ScrollView settings;
+    private SettingsView settings;
+    private RecordingController recording;
     private TextView title;
     private TextView carSwitch;
     private LinearLayout driveTab;
     private LinearLayout settingsTab;
     private TextView fieldError;
     private EditText serverField;
-    private Switch directOnly;
+    private ControlDialog addressDialog;
     private ServerProfile profile;
     private RtcClient rtc;
     private EnvironmentProbe environmentProbe;
@@ -121,12 +121,14 @@ public final class MainActivity extends Activity {
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         toolbar.setPadding(dp(17), 0, dp(17), 0);
         ImageView logo = new ImageView(this);
-        logo.setImageResource(R.drawable.ic_app);
+        logo.setImageResource(R.mipmap.ic_launcher);
         toolbar.addView(logo, new LinearLayout.LayoutParams(dp(31), dp(31)));
         title = label(getString(R.string.app_name), 20, INK, true);
-        title.setSingleLine(true);
+        title.setMaxLines(1);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setAutoSizeTextTypeUniformWithConfiguration(13, 20, 1, TypedValue.COMPLEX_UNIT_SP);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, WRAP, 1);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, MATCH, 1);
         titleParams.leftMargin = dp(9);
         toolbar.addView(title, titleParams);
         carSwitch = action("切换小车", false, this::showCarSelection);
@@ -161,20 +163,27 @@ public final class MainActivity extends Activity {
                 if (!tiltMode && rtc != null) rtc.sendSteering(position);
             }
             @Override public void throttle(int position) { if (rtc != null) rtc.sendThrottle(position); }
-            @Override public void chooseControlMode() { showControlModes(); }
             @Override public void recenterTilt() { if (tiltActive) tiltSteering.recenter(); }
             @Override public void headlight() { if (rtc != null) rtc.toggleHeadlight(); }
             @Override public void environment() { probeEnvironment(); }
             @Override public void help() { if (rtc != null) rtc.requestHelp(); }
-            @Override public void retry() { if (rtc != null) rtc.reconnect(); }
+            @Override public void retry() { if (rtc != null) rtc.retryFromPreview(); }
         }, prefs.getBoolean("flipX", false), prefs.getBoolean("flipY", true));
         tiltSteering = new TiltSteering(this, this::displayRotation, this::sendTiltPosition);
         tiltMode = prefs.getBoolean("tiltMode", false) && tiltSteering.isAvailable();
         drive.setTiltMode(tiltMode);
         environmentProbe = new EnvironmentProbe(drive.video());
         content.addView(drive, new FrameLayout.LayoutParams(MATCH, MATCH));
-        settings = buildSettings();
+        settings = new SettingsView(this, prefs, profile, tiltMode, this::editAddress,
+                this::showControlModes, this::changeDirectOnly);
         content.addView(settings, new FrameLayout.LayoutParams(MATCH, MATCH));
+        recording = new RecordingController(this, drive, settings, carSwitch, () -> {
+            drive.releaseControls();
+            cancelCarDirectory();
+            enableAfterPermission = false;
+            if (rtc != null && rtc.isMicrophoneRequested()) rtc.setMicrophone(false);
+        });
+        toolbar.addView(recording, new LinearLayout.LayoutParams(WRAP, MATCH));
 
         navigation = new LinearLayout(this);
         navigation.setBackgroundColor(Color.WHITE);
@@ -211,20 +220,15 @@ public final class MainActivity extends Activity {
         return insets;
     }
 
-    private ScrollView buildSettings() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setBackgroundColor(BG);
-        LinearLayout section = column();
-        section.setPadding(dp(16), dp(10), dp(16), dp(15));
-        scroll.addView(section, new ScrollView.LayoutParams(MATCH, WRAP));
+    private void changeDirectOnly(boolean enabled) {
+        if (profile == null) return;
+        profile = new ServerProfile(profile.ip, enabled, profile.carId, profile.carName);
+        saveProfile();
+    }
 
-        LinearLayout card = column();
-        card.setPadding(dp(17), dp(16), dp(17), dp(16));
-        card.setBackground(shape(Color.WHITE, 18, LINE));
-        addRow(section, card, 0);
-        addRow(card, label("服务器配置", 21, INK, true), 0);
-        addRow(card, label("服务器公网 IPv4", 14, INK, true), 15);
+    private void editAddress() {
+        addressDialog = new ControlDialog(this, "服务器地址", R.drawable.ic_server);
+        addressDialog.section("服务器公网 IPv4", 15);
         serverField = new EditText(this);
         serverField.setSingleLine(true);
         serverField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -235,25 +239,15 @@ public final class MainActivity extends Activity {
         serverField.setPadding(dp(12), 0, dp(12), 0);
         serverField.setMinHeight(dp(50));
         serverField.setBackground(shape(BG, 10, LINE));
-        addRow(card, serverField, 7);
-        addRow(card, action("粘贴服务器地址", false, this::pasteAddress), 9);
-        directOnly = new Switch(this);
-        directOnly.setText("仅 P2P 直连");
-        directOnly.setTextColor(INK);
-        directOnly.setTextSize(15);
-        directOnly.setMinHeight(dp(48));
-        addRow(card, directOnly, 10);
-        addRow(card, label("默认同时探测直连和 TURN 中继。", 13, MUTED, false), 0);
+        if (profile != null) serverField.setText(profile.ip);
+        addressDialog.add(serverField, 7);
+        addressDialog.add(action("粘贴服务器地址", false, this::pasteAddress), 9);
         fieldError = label("", 14, 0xffa32e2b, false);
         fieldError.setVisibility(View.GONE);
         fieldError.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        addRow(card, fieldError, 10);
-        addRow(card, action("保存并连接", true, this::saveAndConnect), 14);
-        if (profile != null) {
-            serverField.setText(profile.ip);
-            directOnly.setChecked(profile.directOnly);
-        }
-        return scroll;
+        addressDialog.add(fieldError, 10);
+        addressDialog.add(action("保存并连接", true, this::saveAndConnect), 14);
+        addressDialog.show(settings, false);
     }
 
     private void pasteAddress() {
@@ -264,7 +258,7 @@ public final class MainActivity extends Activity {
             return;
         }
         try {
-            ServerProfile value = new ServerProfile(clip.getItemAt(0).getText().toString(), directOnly.isChecked());
+            ServerProfile value = new ServerProfile(clip.getItemAt(0).getText().toString(), settings.directOnly());
             serverField.setText(value.ip);
             setFieldError(null);
         } catch (IllegalArgumentException error) { setFieldError(error.getMessage()); }
@@ -272,14 +266,14 @@ public final class MainActivity extends Activity {
 
     private void saveAndConnect() {
         try {
-            ServerProfile next = new ServerProfile(serverField.getText().toString(), directOnly.isChecked());
+            ServerProfile next = new ServerProfile(serverField.getText().toString(), settings.directOnly());
             if (profile != null && profile.ip.equals(next.ip)) {
                 next = new ServerProfile(next.ip, next.directOnly, profile.carId, profile.carName);
             }
             profile = next;
             saveProfile();
-            serverField.setText(profile.ip);
-            setFieldError(null);
+            settings.setProfile(profile);
+            addressDialog.dismiss();
             startCommunication();
         } catch (IllegalArgumentException error) { setFieldError(error.getMessage()); }
     }
@@ -310,7 +304,6 @@ public final class MainActivity extends Activity {
     private void showSettings() {
         settingsVisible = true;
         cancelCarDirectory();
-        carSwitch.setVisibility(View.GONE);
         updateForeground();
         drive.setVisibility(View.INVISIBLE);
         settings.setVisibility(View.VISIBLE);
@@ -321,22 +314,25 @@ public final class MainActivity extends Activity {
     private void showDrive() {
         if (profile == null) {
             showSettings();
-            serverField.requestFocus();
+            editAddress();
             return;
         }
         settingsVisible = false;
         InputMethodManager input = getSystemService(InputMethodManager.class);
         if (input != null) input.hideSoftInputFromWindow(outer.getWindowToken(), 0);
-        serverField.clearFocus();
         settings.setVisibility(View.GONE);
         drive.setVisibility(View.VISIBLE);
-        title.setText(profile.carName.isEmpty() ? getString(R.string.app_name) : profile.carName);
-        carSwitch.setVisibility(View.VISIBLE);
+        title.setText(settings.recordingMode() ? "录制模式"
+                : profile.carName.isEmpty() ? getString(R.string.app_name) : profile.carName);
+        carSwitch.setContentDescription(profile.carName.isEmpty() ? "切换小车" : "切换小车，当前为" + profile.carName);
         updateTabs();
         drive.setCommunicationEnded(communicationEnded);
-        if (communicationEnded) return;
+        if (communicationEnded) {
+            updateForeground();
+            return;
+        }
         if (rtc == null) {
-            rtc = new RtcClient(this, drive.video(), new RtcClient.Listener() {
+            rtc = new RtcClient(this, drive.video(), profile, new RtcClient.Listener() {
                 @Override public void connection(String message, RtcClient.Connection state) { drive.connection(message, state); }
                 @Override public void steering(boolean enabled) {
                     steeringReady = enabled;
@@ -356,8 +352,9 @@ public final class MainActivity extends Activity {
                 @Override public void microphoneError(boolean resetAudio) { handleMicrophoneError(resetAudio); }
             });
             rtc.setStandard(getPreferences(MODE_PRIVATE).getBoolean("standard", false));
+        } else {
+            rtc.connect(profile);
         }
-        rtc.connect(profile);
         updateForeground();
     }
 
@@ -458,7 +455,6 @@ public final class MainActivity extends Activity {
     }
 
     private void showControlModes() {
-        drive.releaseControls();
         ControlDialog picker = new ControlDialog(this, "控制方式", R.drawable.ic_drive);
         ControlDialog.Choice standard = picker.new Choice(0, 0, "默认", "双摇杆控制油门和方向", false);
         standard.check(!tiltMode);
@@ -479,7 +475,7 @@ public final class MainActivity extends Activity {
         tilt.setEnabled(available);
         tilt.setAlpha(available ? 1f : .55f);
         picker.add(tilt, 8);
-        picker.show(drive, fullscreen);
+        picker.show(settings, false);
     }
 
     private void setTiltMode(boolean enabled) {
@@ -489,6 +485,7 @@ public final class MainActivity extends Activity {
         tiltMode = enabled;
         getPreferences(MODE_PRIVATE).edit().putBoolean("tiltMode", tiltMode).apply();
         drive.setTiltMode(tiltMode);
+        settings.setTiltMode(tiltMode);
         updateTiltSteering();
     }
 
@@ -532,7 +529,7 @@ public final class MainActivity extends Activity {
     }
 
     private void toggleMicrophone() {
-        if (rtc == null) return;
+        if (rtc == null || recording.usesMic()) return;
         if (rtc.isMicrophoneRequested()) {
             rtc.setMicrophone(false);
         } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -553,6 +550,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
+        recording.permissionResult(requestCode);
         if (requestCode != MIC_PERMISSION) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
             enableAfterPermission = true;
@@ -563,7 +561,7 @@ public final class MainActivity extends Activity {
     private void applyMicrophonePermission() {
         if (enableAfterPermission && foreground) {
             enableAfterPermission = false;
-            if (!communicationEnded && !settingsVisible && rtc != null) rtc.setMicrophone(true);
+            if (!communicationEnded && !settingsVisible && !recording.usesMic() && rtc != null) rtc.setMicrophone(true);
         }
     }
 
@@ -603,7 +601,7 @@ public final class MainActivity extends Activity {
     }
 
     private void setFullscreen(boolean enabled) {
-        if (fullscreen == enabled) return;
+        if (fullscreen == enabled || (enabled && settings.recordingMode())) return;
         fullscreen = enabled;
         if (tiltMode) {
             tiltRotating = true;
@@ -666,6 +664,11 @@ public final class MainActivity extends Activity {
         }
     }
 
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        recording.projectionResult(requestCode, resultCode, data);
+    }
+
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
@@ -680,6 +683,7 @@ public final class MainActivity extends Activity {
     }
 
     private void updateForeground() {
+        recording.updatePage(!settingsVisible, foreground);
         boolean active = foreground && !settingsVisible && !communicationEnded;
         if (!active) {
             drive.releaseControls();
@@ -691,11 +695,13 @@ public final class MainActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (fullscreen) setFullscreen(false);
+        else if (recording.stopIfBusy()) return;
         else if (settingsVisible && profile != null) showDrive();
         else super.onBackPressed();
     }
 
     @Override protected void onDestroy() {
+        recording.release();
         outer.removeCallbacks(finishTiltRotation);
         stopTiltSteering();
         cancelCarDirectory();
@@ -756,12 +762,6 @@ public final class MainActivity extends Activity {
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         return column;
-    }
-
-    private void addRow(LinearLayout parent, View child, int margin) {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, WRAP);
-        params.topMargin = dp(margin);
-        parent.addView(child, params);
     }
 
     private GradientDrawable shape(int fill, int radius, int border) {

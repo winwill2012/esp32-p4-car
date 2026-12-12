@@ -16,6 +16,7 @@ idf_component_register(
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE OPUS_BUILD FIXED_POINT DISABLE_FLOAT_API VAR_ARRAYS)
+set_property(SOURCE rtc.c APPEND PROPERTY COMPILE_DEFINITIONS P4_TURN_FIRST=$<BOOL:${P4_TURN_FIRST}>)
 if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
     # Opus is compiled without its generated config.h. The SDK's libc supplies lrintf.
     target_compile_definitions(${COMPONENT_LIB} PRIVATE HAVE_LRINTF)

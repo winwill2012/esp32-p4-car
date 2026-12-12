@@ -26,7 +26,6 @@ final class NativeControlView extends FrameLayout {
         void headlight();
         void environment();
         void help();
-        void chooseControlMode();
         void recenterTilt();
         void retry();
     }
@@ -45,11 +44,13 @@ final class NativeControlView extends FrameLayout {
     private final TextView placeholder;
     private final TextView resolution;
     private final FrameLayout panel;
+    private final FrameLayout phonePanel;
+    private final TextView cameraStatus;
+    private final TextView carBadge;
     private final LinearLayout tools;
     private final TextView pictureButton;
     private final TextView headlightButton;
     private final TextView fullButton;
-    private final TextView modeButton;
     private final TextView environmentButton;
     private final TextView helpButton;
     private final LinearLayout audio;
@@ -61,6 +62,10 @@ final class NativeControlView extends FrameLayout {
     private final TiltPanel tiltPanel;
     private final Actions actions;
     private boolean fullscreen;
+    private boolean recordingMode;
+    private boolean recordingIconsOnly;
+    private boolean recordingMicBusy;
+    private boolean audioReady;
     private RtcClient.Connection connectionState = RtcClient.Connection.IDLE;
     private boolean hasFrame;
     private boolean standard;
@@ -76,6 +81,7 @@ final class NativeControlView extends FrameLayout {
     private int tiltPosition;
     private boolean communicationEnded;
     private boolean probingEnvironment;
+    private boolean helpPending;
     private RtcClient.Microphone mic;
     private String connectionMessage = "正在等待连接";
     private boolean compactTools;
@@ -86,7 +92,7 @@ final class NativeControlView extends FrameLayout {
         this.actions = actions;
         this.horizontal = horizontal;
         this.vertical = vertical;
-        headline = label("实况画面", 22, INK, true);
+        headline = label(context.getString(R.string.car_view), 22, INK, true);
         status = label("正在等待连接", 13, MUTED, false);
         status.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         status.setSingleLine(true);
@@ -111,7 +117,7 @@ final class NativeControlView extends FrameLayout {
         waiting.setOnClickListener(v -> actions.retry());
         connectionAnimation = new ConnectionAnimation(context);
         connectionAnimation.setVisibility(GONE);
-        waiting.addView(connectionAnimation, new LinearLayout.LayoutParams(-1, dp(78)));
+        waiting.addView(connectionAnimation, new LinearLayout.LayoutParams(-1, dp(58)));
         placeholder = label("正在等待连接", 15, 0xffd2e9e3, true);
         placeholder.setGravity(Gravity.CENTER);
         placeholder.setOnClickListener(v -> actions.retry());
@@ -123,6 +129,19 @@ final class NativeControlView extends FrameLayout {
         badge.bottomMargin = dp(9);
         panel.addView(resolution, badge);
         resolution.setVisibility(GONE);
+        carBadge = addCameraBadge(panel, context.getString(R.string.car_view));
+        carBadge.setVisibility(GONE);
+
+        phonePanel = new FrameLayout(context);
+        phonePanel.setBackgroundColor(VIDEO_BG);
+        phonePanel.setVisibility(GONE);
+        cameraStatus = label("正在开启手机摄像头", 14, 0xffd2e9e3, true);
+        cameraStatus.setGravity(Gravity.CENTER);
+        cameraStatus.setPadding(dp(12), dp(12), dp(12), 0);
+        cameraStatus.setBackgroundColor(VIDEO_BG);
+        cameraStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        phonePanel.addView(cameraStatus, new FrameLayout.LayoutParams(-1, -1));
+        addCameraBadge(phonePanel, "手机视角");
 
         tools = new LinearLayout(context);
         headlightButton = button("大灯", R.drawable.ic_headlight, true, actions::headlight);
@@ -135,8 +154,6 @@ final class NativeControlView extends FrameLayout {
         LinearLayout.LayoutParams full = new LinearLayout.LayoutParams(-2, -1);
         full.leftMargin = dp(6);
         tools.addView(fullButton, full);
-        modeButton = button("控制方式", R.drawable.ic_control_mode, true, actions::chooseControlMode);
-        modeButton.setContentDescription("控制方式，当前为默认");
         environmentButton = button("环境探测", R.drawable.ic_environment, true, actions::environment);
         environmentButton.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         helpButton = button("请求帮助", R.drawable.ic_help, true, actions::help);
@@ -162,11 +179,11 @@ final class NativeControlView extends FrameLayout {
         steering.joystick.setEnabled(false);
         tiltPanel = new TiltPanel();
         tiltPanel.setVisibility(GONE);
+        addView(phonePanel);
         addView(panel);
         addView(headline);
         addView(status);
         addView(tools);
-        addView(modeButton);
         addView(environmentButton);
         addView(helpButton);
         addView(audio);
@@ -181,6 +198,67 @@ final class NativeControlView extends FrameLayout {
     }
 
     NativeVideoView video() { return video; }
+
+    private TextView addCameraBadge(FrameLayout target, String name) {
+        TextView badge = label(name, 11, Color.WHITE, true);
+        badge.setGravity(Gravity.CENTER);
+        badge.setSingleLine(true);
+        badge.setEllipsize(TextUtils.TruncateAt.END);
+        badge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        badge.setBackground(shape(0xb5102926, 7));
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        params.setMarginStart(dp(8));
+        params.topMargin = dp(7);
+        target.addView(badge, params);
+        return badge;
+    }
+
+    void attachPhonePreview(PhoneCameraPreview preview, Runnable retry) {
+        phonePanel.addView(preview, 0, new FrameLayout.LayoutParams(-1, -1));
+        cameraStatus.setOnClickListener(view -> retry.run());
+        showCameraStatus(false, null);
+    }
+
+    void showCameraStatus(boolean ready, String error) {
+        boolean retry = !ready && !TextUtils.isEmpty(error);
+        cameraStatus.setVisibility(ready ? GONE : VISIBLE);
+        cameraStatus.setClickable(retry);
+        cameraStatus.setFocusable(retry);
+        cameraStatus.setText(retry ? error + "\n轻点重试" : "正在开启手机摄像头");
+    }
+
+    void setRecordingMode(boolean enabled) {
+        if (recordingMode == enabled) return;
+        if (enabled && fullscreen) setFullscreen(false);
+        releaseControls();
+        recordingMode = enabled;
+        panel.setBackground(shape(VIDEO_BG, enabled ? 0 : 18));
+        phonePanel.setVisibility(enabled ? VISIBLE : GONE);
+        carBadge.setVisibility(enabled ? VISIBLE : GONE);
+        headline.setVisibility(enabled ? GONE : VISIBLE);
+        status.setVisibility(enabled ? GONE : VISIBLE);
+        fullButton.setVisibility(enabled ? GONE : VISIBLE);
+        int padding = dp(enabled ? 4 : 10);
+        for (TextView button : new TextView[]{headlightButton, pictureButton, environmentButton, helpButton}) {
+            button.setPadding(padding, 0, padding, 0);
+            button.setTextSize(enabled ? 12 : 13);
+            button.setBackground(toolBackground(button.isSelected()));
+        }
+        connectionAnimation.getLayoutParams().height = dp(enabled ? 44 : 58);
+        throttle.setFloating(enabled);
+        steering.setFloating(enabled);
+        tiltPanel.style(enabled);
+        tiltPanel.title.setVisibility(enabled ? GONE : VISIBLE);
+        if (!enabled) {
+            headlightButton.getLayoutParams().width = pictureButton.getLayoutParams().width = LayoutParams.WRAP_CONTENT;
+            video.getLayoutParams().width = LayoutParams.MATCH_PARENT;
+        }
+        updateActionLabels();
+        updateCommunicationLabel();
+        setAudio(audioReady, sound, mic);
+        updateVideoStatus();
+        requestLayout();
+    }
 
     void connection(String message, RtcClient.Connection state) {
         connectionState = state;
@@ -203,10 +281,11 @@ final class NativeControlView extends FrameLayout {
         boolean showing = isLive() && hasFrame;
         boolean loading = !showing && connectionState != RtcClient.Connection.IDLE;
         placeholder.setText(isLive() ? "正在等待摄像头画面" : connectionMessage);
-        waiting.setPadding(dp(14), loading && !fullscreen ? dp(24) : 0, dp(14), 0);
+        waiting.setPadding(dp(14), 0, dp(14), 0);
         connectionAnimation.setVisibility(loading ? VISIBLE : GONE);
         waiting.setVisibility(showing ? GONE : VISIBLE);
-        resolution.setVisibility(showing && !fullscreen ? VISIBLE : GONE);
+        resolution.setVisibility(showing && !fullscreen && !recordingMode ? VISIBLE : GONE);
+        updatePadVisibility();
         boolean canProbe = showing && !probingEnvironment;
         environmentButton.setEnabled(canProbe);
         environmentButton.setAlpha(canProbe || probingEnvironment ? 1f : .55f);
@@ -214,17 +293,30 @@ final class NativeControlView extends FrameLayout {
 
     void setEnvironmentPending(boolean pending) {
         probingEnvironment = pending;
-        environmentButton.setText(pending ? "探测中" : "环境探测");
+        updateActionLabels();
         environmentButton.setContentDescription(pending ? "正在分析摄像头照片" : "环境探测");
         updateVideoStatus();
     }
 
     void help(boolean ready, boolean pending) {
-        helpButton.setText(pending ? "发送中" : "请求帮助");
+        helpPending = pending;
+        updateActionLabels();
         helpButton.setContentDescription(pending ? "正在等待小车确认"
                 : ready ? "请求帮助" : "当前小车暂不可请求帮助");
         helpButton.setEnabled(ready && !pending);
         helpButton.setAlpha(ready ? 1f : .55f);
+    }
+
+    private void updateActionLabels() {
+        if (recordingMode && recordingIconsOnly) {
+            setButtonPresentation(environmentButton, "");
+            setButtonPresentation(helpButton, "");
+            return;
+        }
+        setButtonPresentation(environmentButton, recordingMode ? (probingEnvironment ? "分析" : "探测")
+                : probingEnvironment ? "探测中" : "环境探测");
+        setButtonPresentation(helpButton, recordingMode ? (helpPending ? "发送" : "求助")
+                : helpPending ? "发送中" : "请求帮助");
     }
 
     void steering(boolean enabled) {
@@ -240,11 +332,17 @@ final class NativeControlView extends FrameLayout {
         releaseControls();
         tiltMode = enabled;
         steering(steeringReady);
-        steering.setVisibility(enabled ? GONE : VISIBLE);
-        tiltPanel.setVisibility(enabled ? VISIBLE : GONE);
-        modeButton.setContentDescription(enabled ? "控制方式，当前为陀螺仪" : "控制方式，当前为默认");
+        updatePadVisibility();
         setTiltSteering(false, 0);
         requestLayout();
+    }
+
+    private void updatePadVisibility() {
+        // Leave the retry message and its touch target clear while waiting for a frame.
+        int visibility = recordingMode && !(isLive() && hasFrame) ? INVISIBLE : VISIBLE;
+        throttle.setVisibility(visibility);
+        steering.setVisibility(tiltMode ? GONE : visibility);
+        tiltPanel.setVisibility(tiltMode ? visibility : GONE);
     }
 
     void setTiltSteering(boolean ready, int position) {
@@ -296,24 +394,42 @@ final class NativeControlView extends FrameLayout {
         int color = headlight ? 0xff593e05 : Color.WHITE;
         headlightButton.setTextColor(color);
         headlightButton.setCompoundDrawableTintList(ColorStateList.valueOf(color));
-        headlightButton.setBackground(ripple(headlight ? 0xfff5d48c : 0xd5263d39, 11));
+        headlightButton.setBackground(toolBackground(headlight));
+    }
+
+    private RippleDrawable toolBackground(boolean selected) {
+        return ripple(selected ? 0xfff5d48c : recordingMode ? 0xa6102926 : 0xd5263d39, 11);
+    }
+
+    void setRecordingMicBusy(boolean busy) {
+        if (recordingMicBusy == busy) return;
+        recordingMicBusy = busy;
+        setAudio(audioReady, sound, mic);
     }
 
     void setAudio(boolean ready, boolean sound, RtcClient.Microphone mic) {
+        audioReady = ready;
         this.sound = sound;
         this.mic = mic;
         styleAudio(speakerButton, ready, sound, sound ? "关闭声音" : "开启声音");
         boolean starting = mic == RtcClient.Microphone.STARTING;
         boolean active = mic == RtcClient.Microphone.ON;
-        styleAudio(microphoneButton, ready, active, active ? "关闭麦克风" : starting ? "取消开启麦克风" : "开启麦克风");
-        if (starting) setButtonLabel(microphoneButton, "开启中");
+        styleAudio(microphoneButton, ready && !recordingMicBusy, active && !recordingMicBusy,
+                recordingMicBusy ? "录屏正在使用麦克风，暂时无法对讲"
+                        : active ? "关闭麦克风" : starting ? "取消开启麦克风" : "开启麦克风");
+        if (recordingMicBusy) setButtonLabel(microphoneButton, "录音中");
+        else if (starting) setButtonLabel(microphoneButton, "开启中");
+    }
+
+    private void updateCommunicationLabel() {
+        String label = communicationEnded ? "重新连接" : "结束通讯";
+        communicationButton.setText(recordingMode ? (communicationEnded ? "重连" : "断开") : label);
+        communicationButton.setContentDescription(label);
     }
 
     void setCommunicationEnded(boolean ended) {
         communicationEnded = ended;
-        String label = ended ? "重新连接" : "结束通讯";
-        communicationButton.setText(label);
-        communicationButton.setContentDescription(label);
+        updateCommunicationLabel();
         communicationButton.setCompoundDrawablesWithIntrinsicBounds(ended ? R.drawable.ic_connect : R.drawable.ic_disconnect, 0, 0, 0);
         int color = ended ? GREEN : 0xff9a3939;
         communicationButton.setTextColor(color);
@@ -339,12 +455,14 @@ final class NativeControlView extends FrameLayout {
         button.setTextColor(color);
         button.setCompoundDrawableTintList(ColorStateList.valueOf(color));
         button.setBackground(ripple(active ? GREEN : fullscreen ? 0xd5243c38 : LIGHT, 12));
-        setButtonLabel(button, fullscreen ? (button == speakerButton ? "声音" : "麦克风") : name);
+        setButtonLabel(button, recordingMode ? (button == speakerButton ? "声音" : "对讲")
+                : fullscreen ? (button == speakerButton ? "声音" : "麦克风") : name);
     }
 
     void quality(boolean standard, boolean usable) { this.standard = standard; canSwitch = usable; }
 
     void setFullscreen(boolean enabled) {
+        if (recordingMode) return;
         releaseControls();
         fullscreen = enabled;
         headline.setVisibility(enabled ? GONE : VISIBLE);
@@ -358,10 +476,10 @@ final class NativeControlView extends FrameLayout {
         steering.style(enabled);
         tiltPanel.style(enabled);
         LinearLayout.LayoutParams animationSize = (LinearLayout.LayoutParams) connectionAnimation.getLayoutParams();
-        animationSize.height = dp(enabled ? 112 : 78);
+        animationSize.height = dp(enabled ? 112 : 58);
         connectionAnimation.setLayoutParams(animationSize);
         updateStatusLabel();
-        setAudio(microphoneButton.isEnabled(), sound, mic);
+        setAudio(audioReady, sound, mic);
         updateVideoStatus();
         requestLayout();
     }
@@ -406,6 +524,10 @@ final class NativeControlView extends FrameLayout {
             return;
         }
         compactTools = false;
+        if (recordingMode) {
+            arrangeRecording(width, height);
+            return;
+        }
         int margin = dp(15);
         int content = width - margin * 2;
         int top = dp(47);
@@ -416,14 +538,11 @@ final class NativeControlView extends FrameLayout {
         place(panel, content, playerHeight, margin, top);
         int videoToolsWidth = buttonWidth(headlightButton, "大灯") + buttonWidth(pictureButton, "画面")
                 + buttonWidth(fullButton, "全屏") + dp(12);
-        boolean showToolText = content - videoToolsWidth >= dp(66);
+        boolean showToolText = videoToolsWidth + dp(16) <= content;
         setButtonPresentation(headlightButton, showToolText ? "大灯" : "");
         setButtonPresentation(pictureButton, showToolText ? "画面" : "");
         setButtonPresentation(fullButton, showToolText ? "全屏" : "");
-        if (!showToolText) videoToolsWidth = dp(126);
         placeEnd(tools, -2, dp(38), margin + dp(8), top + dp(8));
-        int modeWidth = arrangeModeButton(content - videoToolsWidth - dp(22));
-        place(modeButton, modeWidth, dp(38), margin + dp(8), top + dp(8));
         place(environmentButton, buttonWidth(environmentButton, "环境探测"), dp(42),
                 margin + dp(8), top + playerHeight - dp(50));
         placeEnd(helpButton, buttonWidth(helpButton, "请求帮助"), dp(42),
@@ -435,6 +554,58 @@ final class NativeControlView extends FrameLayout {
         place(steering, padWidth, padHeight, margin + padWidth + dp(10), padTop);
         place(tiltPanel, padWidth, padHeight, margin + padWidth + dp(10), padTop);
         place(audio, content, dp(47), margin, padTop + padHeight + dp(10));
+    }
+
+    private void arrangeRecording(int width, int height) {
+        int gap = Math.min(dp(6), height / 20);
+        int audioHeight = Math.min(dp(46), height / 6);
+        int carBottom = height - audioHeight - 2 * gap;
+        int carHeight = Math.min(Math.round(width * 9f / 16), carBottom * 2 / 3);
+        int carTop = carBottom - carHeight;
+        place(phonePanel, width, carTop, 0, 0);
+        place(panel, width, carHeight, 0, carTop);
+        place(audio, Math.max(1, width - dp(20)), audioHeight, dp(10), carBottom + gap);
+        // In a very short multi-window viewport, letterbox the feed instead of cropping it.
+        FrameLayout.LayoutParams frame = (FrameLayout.LayoutParams) video.getLayoutParams();
+        frame.width = Math.min(width, Math.round(carHeight * 16f / 9));
+        frame.gravity = Gravity.CENTER;
+
+        int edge = dp(8);
+        int toolTop = carTop + gap;
+        int toolHeight = Math.min(dp(40), carHeight / 4);
+        int spacing = dp(6);
+        int rowWidth = width - 2 * edge - 3 * spacing;
+        FrameLayout.LayoutParams badge = (FrameLayout.LayoutParams) carBadge.getLayoutParams();
+        int badgeWidth = (int) Math.ceil(carBadge.getPaint().measureText(carBadge.getText().toString()))
+                + carBadge.getPaddingLeft() + carBadge.getPaddingRight();
+        badge.width = Math.max(0, Math.min(badgeWidth, rowWidth - 4 * dp(44) - spacing));
+        badge.height = Math.min(toolHeight, Math.max(dp(24),
+                carBadge.getLineHeight() + carBadge.getPaddingTop() + carBadge.getPaddingBottom()));
+        badge.topMargin = gap + (toolHeight - badge.height) / 2;
+        carBadge.setVisibility(badge.width >= dp(40) ? VISIBLE : GONE);
+        if (carBadge.getVisibility() == VISIBLE) rowWidth -= badge.width + spacing;
+        int buttonRoom = Math.max(1, rowWidth / 4);
+        int preferred = buttonWidth(headlightButton, "大灯");
+        recordingIconsOnly = buttonRoom < preferred;
+        int cell = Math.min(buttonRoom, recordingIconsOnly ? dp(44) : Math.max(dp(64), preferred));
+        int step = cell + spacing;
+        int left = width - edge - 4 * cell - 3 * spacing;
+        setButtonPresentation(headlightButton, recordingIconsOnly ? "" : "大灯");
+        setButtonPresentation(pictureButton, recordingIconsOnly ? "" : "画面");
+        updateActionLabels();
+        headlightButton.getLayoutParams().width = pictureButton.getLayoutParams().width = cell;
+        place(tools, 2 * cell + spacing, toolHeight, left, toolTop);
+        place(environmentButton, cell, toolHeight, left + 2 * step, toolTop);
+        place(helpButton, cell, toolHeight, left + 3 * step, toolTop);
+
+        int bottom = carBottom - edge;
+        int room = Math.max(0, bottom - toolTop - toolHeight - gap);
+        int throttleHeight = Math.min(dp(142), room);
+        int steeringHeight = Math.min(dp(98), room);
+        int tiltHeight = Math.min(dp(78), room);
+        place(throttle, Math.min(dp(92), width / 4), throttleHeight, edge, bottom - throttleHeight);
+        placeEnd(steering, Math.min(dp(158), width * 2 / 5), steeringHeight, edge, bottom - steeringHeight);
+        placeEnd(tiltPanel, Math.min(dp(124), width * 2 / 5), tiltHeight, edge, bottom - tiltHeight);
     }
 
     private void arrangeFullscreen(int width, int height) {
@@ -457,12 +628,10 @@ final class NativeControlView extends FrameLayout {
         int toolsWidth = Math.min(sideWidth, compactTools ? dp(146) : fullToolsWidth);
         placeEnd(tools, toolsWidth, dp(44), right, top);
         place(audio, audioWidth, dp(44), left + (safeWidth - audioWidth) / 2, top);
-        int statusWidth = Math.min(Math.max(0, sideWidth - dp(50)),
+        int statusWidth = Math.min(sideWidth,
                 (int) Math.ceil(status.getPaint().measureText(status.getText().toString()))
                         + status.getPaddingLeft() + status.getPaddingRight() + dp(1));
-        int modeWidth = arrangeModeButton(sideWidth - statusWidth - dp(6));
         place(status, statusWidth, dp(32), left, top + dp(6));
-        place(modeButton, modeWidth, dp(44), left + statusWidth + dp(6), top);
 
         int padBottom = height - insetBottom - dp(10);
         int halfWidth = Math.max(0, (safeWidth - dp(16)) / 2);
@@ -491,14 +660,6 @@ final class NativeControlView extends FrameLayout {
         int iconWidth = button.getCompoundDrawables()[0].getIntrinsicWidth();
         return Math.max(dp(48), button.getPaddingLeft() + iconWidth + dp(4) + button.getPaddingRight()
                 + (int) Math.ceil(button.getPaint().measureText(text)) + dp(1));
-    }
-
-    private int arrangeModeButton(int available) {
-        String label = tiltMode ? "陀螺仪" : "控制方式";
-        int preferred = buttonWidth(modeButton, label);
-        boolean showText = available >= preferred;
-        setButtonPresentation(modeButton, showText ? label : "");
-        return showText ? preferred : dp(44);
     }
 
     private void setButtonLabel(TextView button, String text) {
@@ -643,7 +804,7 @@ final class NativeControlView extends FrameLayout {
         }
 
         void style(boolean fullscreen) {
-            setBackground(shape(fullscreen ? 0xd51d3834 : Color.WHITE, 15));
+            setBackground(shape(recordingMode ? 0x95102926 : fullscreen ? 0xd51d3834 : Color.WHITE, 15));
             title.setTextColor(fullscreen ? Color.WHITE : INK);
             direction.setTextColor(fullscreen ? 0xffdaeee7 : MUTED);
             int color = fullscreen ? Color.WHITE : GREEN;
@@ -675,6 +836,14 @@ final class NativeControlView extends FrameLayout {
             addView(joystick, new LinearLayout.LayoutParams(-1, 0, 1));
             addView(hint, new LinearLayout.LayoutParams(-2, -2));
             style(false);
+        }
+
+        void setFloating(boolean enabled) {
+            style(enabled);
+            int padding = enabled ? 0 : dp(8);
+            setPadding(padding, padding, padding, padding);
+            title.setVisibility(enabled ? GONE : VISIBLE);
+            hint.setVisibility(enabled ? GONE : VISIBLE);
         }
 
         void style(boolean fullscreen) {

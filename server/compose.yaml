@@ -56,7 +56,7 @@ services:
       - --min-port=49180
       - --max-port=49219
       - --user-quota=4
-      - --total-quota=12
+      - --total-quota=32
       - --denied-peer-ip=0.0.0.0-0.255.255.255
       - --denied-peer-ip=10.0.0.0-10.255.255.255
       - --denied-peer-ip=100.64.0.0-100.127.255.255
