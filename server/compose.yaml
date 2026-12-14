@@ -6,6 +6,7 @@ services:
     environment:
       SIGNAL_BIND: 0.0.0.0
       PUBLIC_ORIGIN: https://${PUBLIC_IP:?Run bash setup.sh with your public IPv4}
+      WEBVIEW_ORIGIN: ${WEBVIEW_ORIGIN:-}
       TURN_HOST: ${PUBLIC_IP}
       DEVICE_KEY: ${DEVICE_KEY:?Run bash setup.sh}
       TURN_SECRET: ${TURN_SECRET:?Run bash setup.sh}

@@ -27,7 +27,7 @@ bash setup.sh 你的公网IPv4
 
 ### 启用环境探测
 
-在服务器的 `.env` 中设置 `DEEPSEEK_API_KEY`，限制该文件的读取权限，然后运行 `docker compose up -d --build signaling`。Android App 连接服务器后即可使用环境探测。
+在服务器的 `.env` 中设置 `DEEPSEEK_API_KEY`，限制该文件的读取权限，然后运行 `docker compose up -d --build signaling`。Android、微信小程序和网页端均可使用环境探测。双画面模式只会发送小车视角的一帧。
 
 每次点击「环境探测」，App 会把当前小车画面的一帧作为 JPEG 上传到 `POST /p4-intercom/rtc/environment`。接口同一时间处理一次请求，单张照片最大 512 KiB。服务器把本次照片交给 DeepSeek 的 `deepseek-flash` 图像接口，并返回中文描述。 [DeepSeek 图像接口说明](https://api-docs.deepseek.com/guides/vision/)
 
@@ -43,11 +43,36 @@ bash setup.sh 你的公网IPv4
 P4_CARS='[{"id":"car-2","name":"小车 2","key":"用新生成的64位十六进制密钥替换"}]'
 ```
 
-在每辆新车的 `firmware/src/config.local.h` 中填写同一个 `INTERCOM_HOST` 和各自的 `DEVICE_KEY`，按[板型和 ESP-IDF 版本](../firmware/README.md)编译烧录。运行 `docker compose up -d signaling` 应用配置，再从 Android App 控制页选择「切换小车」。H5 和微信小程序继续连接默认小车。
+在每辆新车的 `firmware/src/config.local.h` 中填写同一个 `INTERCOM_HOST` 和各自的 `DEVICE_KEY`，按[板型和 ESP-IDF 版本](../firmware/README.md)编译烧录。运行 `docker compose up -d signaling` 应用配置，再从 Android、H5 或微信小程序的控制页选择「切换小车」。同一辆车同一时间只接受一个控制端。
 
 脚本会从 Linux 默认路由读取 TURN 的本机网卡地址。多网卡或云网络使用其他地址时，第二个参数可指定 TURN 绑定的本机 IPv4，例如 `bash setup.sh 你的公网IPv4 10.0.1.5`。公网地址经云平台映射时，TURN 的监听和中继端口需要保持原端口号。
 
 证书签发失败时优先检查公网 IP、入站端口和端口占用。更换公网 IP 时，在 `.env` 中更新 `PUBLIC_IP`，重新运行脚本生成连接地址和固件配置，再更新 App 和固件。设备密钥和 TURN 密钥会保留。
+
+## 微信小程序与公网 IP 共用服务器
+
+已使用本仓库 Docker Compose 部署的用户，可以保留 Android 和 P4 的公网 IP 入口，给微信小程序添加业务域名。先把域名解析到这台服务器，下面用 `rc.example.com` 举例。升级会中断当前会话，请先停车并结束通讯。
+
+1. 同步更新 `server/` 源码和 `web/` 资源，保留原有 `.env`、证书卷和本地配置。在 `.env` 追加 `WEBVIEW_ORIGIN=https://rc.example.com`，域名使用小写，末尾不加斜杠。服务只接受配置的来源。
+2. 在 `Caddyfile` 末尾增加以下站点，保留原有 IP 站点。将校验文件名和内容换成微信公众平台实际提供的值，验证完成后可移除对应的 `respond` 行。
+
+```caddyfile
+https://rc.example.com {
+    respond /实际校验文件名.txt "实际校验文件内容"
+    reverse_proxy signaling:18128
+}
+```
+
+3. 在 `server/` 中依次执行以下命令。若已配置域名且本次只升级控制功能，更新 `signaling` 即可。
+
+```sh
+docker compose up -d --build signaling
+docker compose up -d --force-recreate --no-deps https
+curl -fsS https://rc.example.com/healthz
+curl -fsS https://rc.example.com/p4-intercom/rtc/cars
+```
+
+4. 按[小程序说明](../miniprogram/README.md)完成业务域名验证和导入。先检查域名下的控制页，再更新小程序。只有旧的 `rtc.js` 和 `style.css` 无法加载新的控制页，完整资源列表以 [Dockerfile](Dockerfile) 为准。
 
 ## 现有域名部署
 
@@ -68,6 +93,7 @@ npm install --omit=dev
 | `DEVICE_KEY` | 固件的设备密钥 |
 | `P4_CARS` | 可选的额外小车 JSON 数组，包含独立的 id、name 和 key |
 | `PUBLIC_ORIGIN` | 用户访问 H5 的 HTTPS 源，例如 `https://rc.example.com`，不带结尾斜杠 |
+| `WEBVIEW_ORIGIN` | 可选的第二个 HTTPS 源。业务域名与 `PUBLIC_ORIGIN` 相同时留空 |
 | `TURN_HOST` | 客户端可访问的 TURN 域名或公网地址，不带协议和端口 |
 | `TURN_SECRET` | 与 coturn 的 `static-auth-secret` 一致的密钥 |
 | `DEEPSEEK_API_KEY` | 服务器调用 DeepSeek 的密钥，启用环境探测时设置 |
@@ -81,7 +107,7 @@ npm install --omit=dev
 3. 放行 HTTPS 的 TCP 443，以及 TURN 的 UDP 3478。需要 TURN 的 TCP 备用链路时同时放行 TCP 3478。再放行与 coturn `min-port` 和 `max-port` 一致的 UDP 中继端口范围，本项目联调使用 49180–49219。
 4. 手机访问 `https://rc.example.com/p4-intercom/rtc/`，把示例域名换成自己的服务端地址。点击声音和麦克风按钮分别开启收听与说话。
 
-默认固件优先使用 TURN，失败后同时检查直连和中继。H5 按实际采用的路径标记 P2P 或 TURN。在 Android App「设置」开启「仅 P2P 直连」，或在 H5 地址末尾追加 `#ice=direct`，即可禁止使用 TURN。直连时服务器继续承担网页、信令及 STUN 探测。
+默认固件优先使用 TURN，失败后同时检查直连和中继。画面仅显示连接状态。在 Android 或微信小程序「设置」开启「仅 P2P 直连」，或在 H5 地址末尾追加 `#ice=direct`，即可禁止使用 TURN。直连时服务器继续承担网页、信令及 STUN 探测。
 
 Compose 配置预留 40 个 UDP 中继端口，总分配上限为 32，每个临时用户名最多分配 4 个。一次观看可能使用多个分配。排查连续重连时无法出图的问题，可以核对 coturn 的分配数量和配额。测试时用「结束通讯」释放连接，强制终止 App 可能让旧的 UDP 分配在服务器上保留到过期。
 

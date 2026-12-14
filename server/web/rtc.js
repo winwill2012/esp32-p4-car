@@ -1,10 +1,17 @@
-const linkOptions = location.hash.slice(1).split('&');
-const lightTheme = linkOptions.includes('theme=light');
-const directOnly = linkOptions.includes('ice=direct');
-if (lightTheme) {
-  document.documentElement.classList.add('light-theme');
-  document.querySelector('meta[name="theme-color"]').content = '#f3f7f7';
-}
+import { createRecording } from './rtc-recording.js';
+import { createFeatures } from './rtc-features.js';
+import { createTilt } from './rtc-tilt.js';
+import { createEchoFilter } from './rtc-echo.js';
+
+const options = new URLSearchParams(location.hash.slice(1));
+const directOnly = options.get('ice') === 'direct';
+const recordMode = options.get('record') === '1';
+document.body.classList.toggle('recording-mode', recordMode);
+document.body.classList.toggle('mini', options.get('mini') === '1');
+const communication = document.querySelector('#communication');
+const help = document.querySelector('#help');
+const probe = document.querySelector('#environment');
+const resolution = document.querySelector('#resolution');
 const video = document.querySelector('#video');
 const speaker = document.querySelector('#speaker');
 const audioButton = document.querySelector('#audio');
@@ -16,11 +23,12 @@ const placeholder = document.querySelector('#placeholder');
 const fullscreenShell = document.querySelector('#fullscreen-shell');
 const driveView = document.querySelector('#drive-view');
 const fullscreenButton = document.querySelector('#fullscreen');
-const orientationMenu = document.querySelector('#video-orientation');
 const qualityMenu = document.querySelector('#video-quality');
 const qualityLabel = document.querySelector('#quality-label');
 const qualityButtons = [...qualityMenu.querySelectorAll('button[data-quality]')];
-const videoMenus = [orientationMenu, qualityMenu];
+qualityMenu.querySelector('.picture-layer').addEventListener('click', event => {
+  if (event.target.matches('.picture-layer, #picture-close')) qualityMenu.open = false;
+});
 const flipControls = [
   { button: document.querySelector('#flip-horizontal'), attribute: 'data-flip-x', bit: 1 },
   { button: document.querySelector('#flip-vertical'), attribute: 'data-flip-y', bit: 2 },
@@ -44,6 +52,12 @@ let signal, call, micStream, retry, stopped = false;
 let wantsAudio = false;
 let hostVisible = true;
 let gatherAllOnRetry = false;
+let recordingMicBusy = false, micOpening, echoFilter, noticeTimeout;
+let blurred = false;
+const pageActive = () => !document.hidden && hostVisible;
+const modalOpen = () => qualityMenu.open || Boolean(document.querySelector('dialog[open]'));
+const canDrive = () => pageActive() && !blurred && !modalOpen() && call?.connected &&
+  call.fresh && performance.now() - call.lastFrame < 1300 && signal?.readyState === WebSocket.OPEN;
 
 const ORIENTATION_KEY = 'p4-car-video-orientation-v1';
 const QUALITY_KEY = 'p4-car-video-quality-v1';
@@ -73,11 +87,6 @@ for (const { button, bit } of flipControls) {
   });
 }
 applyOrientation();
-document.addEventListener('pointerdown', event => {
-  for (const menu of videoMenus) {
-    if (menu.open && !menu.contains(event.target)) menu.open = false;
-  }
-});
 
 function renderQuality(quality = preferredQuality, standardSupported = true) {
   qualityLabel.textContent = quality === 'sd' ? '标清' : '高清';
@@ -109,18 +118,13 @@ for (const button of qualityButtons) {
 renderQuality();
 
 function sendSteering(position) {
-  if (document.hidden && position !== 0) return false;
-  if (!call?.steering || signal?.readyState !== WebSocket.OPEN || signal.bufferedAmount > 1024) return false;
-  send({ type: 'steer', id: call.id, position });
-  return true;
+  if (!call?.steering || (position !== 0 && (!canDrive() || signal.bufferedAmount > 1024))) return false;
+  return send({ type: 'steer', id: call.id, position });
 }
 
 function sendThrottle(position) {
-  if (!call?.connected || !(call.motor || call.lights) || signal?.readyState !== WebSocket.OPEN) return false;
-  if (position !== 0 && (!hostVisible || document.hidden || signal.bufferedAmount > 1024)) return false;
-  const type = call.motor ? 'drive' : 'throttle';
-  send({ type, id: call.id, position: call.motor ? position : Math.min(0, position) });
-  return true;
+  if (!call?.motor || (position !== 0 && (!canDrive() || signal.bufferedAmount > 1024))) return false;
+  return send({ type: 'drive', id: call.id, position });
 }
 
 function createJoystick(element, { vertical = false, sendPosition, readout }) {
@@ -162,15 +166,15 @@ function createJoystick(element, { vertical = false, sendPosition, readout }) {
   function updateCommand() {
     const now = performance.now();
     if (position === sentPosition && (position === 0 || now - sentAt < STEERING_HEARTBEAT_MS)) return;
-    if (!sendPosition(position)) return;
+    if (!sendPosition(position)) return release();
     sentPosition = position;
     sentAt = now;
   }
 
   function start() {
     if (!sendPosition) return;
-    updateCommand();
     interval ??= setInterval(updateCommand, STEERING_UPDATE_MS);
+    updateCommand();
   }
 
   function release() {
@@ -189,7 +193,7 @@ function createJoystick(element, { vertical = false, sendPosition, readout }) {
   }
 
   element.addEventListener('pointerdown', event => {
-    if (element.getAttribute('aria-disabled') === 'true' || event.button !== 0 ||
+    if (!canDrive() || element.getAttribute('aria-disabled') === 'true' || event.button !== 0 ||
         pointer !== undefined || key !== undefined) return;
     element.setPointerCapture(event.pointerId);
     pointer = event.pointerId;
@@ -205,7 +209,7 @@ function createJoystick(element, { vertical = false, sendPosition, readout }) {
     });
   }
   element.addEventListener('keydown', event => {
-    if (element.getAttribute('aria-disabled') === 'true' || pointer !== undefined ||
+    if (!canDrive() || element.getAttribute('aria-disabled') === 'true' || pointer !== undefined ||
         (event.key !== negativeKey && event.key !== positiveKey)) return;
     event.preventDefault();
     if (key === event.key) return;
@@ -225,27 +229,58 @@ function createJoystick(element, { vertical = false, sendPosition, readout }) {
 
 const releaseSteering = createJoystick(steering, { sendPosition: sendSteering, readout: steeringValue });
 const releaseThrottle = createJoystick(throttle, { vertical: true, sendPosition: sendThrottle, readout: throttleValue });
+const tilt = createTilt({
+  enabled: options.get('steering') === 'tilt', rotated: () => driveView.hasAttribute('data-rotated'),
+  send: sendSteering, notify: showAudioStatus,
+});
+const features = createFeatures({ recording: recordMode, video, release: releaseControls, onSwitch: reconnect });
+const recording = createRecording({
+  enabled: recordMode, recordMic: options.get('recordMic') === '1', recordInternal: options.get('recordAudio') === '1',
+  stopMic, onMicBusy(busy) { recordingMicBusy = busy; renderControls(); }, notify: showAudioStatus,
+});
 
 function releaseControls() {
   releaseSteering();
   releaseThrottle();
+  tilt.reset();
 }
 
-function enableSteering(enabled) {
-  if (!enabled) releaseSteering();
-  steering.setAttribute('aria-disabled', String(!enabled));
-  steeringOffline.hidden = enabled;
-  steeringValue.hidden = !enabled;
-}
-
-function renderLights() {
-  const ready = Boolean(call?.connected && call.lights);
+function renderControls() {
+  const drive = Boolean(canDrive());
+  const turn = Boolean(drive && call.steering);
+  const motor = Boolean(drive && call.motor);
+  if (!turn) releaseSteering();
+  if (!motor) releaseThrottle();
+  tilt.setActive(turn);
+  steering.setAttribute('aria-disabled', String(!turn));
+  steeringOffline.hidden = turn;
+  steeringValue.hidden = !turn;
+  throttle.setAttribute('aria-disabled', String(!motor));
+  throttleMode.textContent = motor ? '松手停止' : '等待小车连接';
+  const connected = pageActive() && call?.connected;
+  const ready = Boolean(connected && call.lights);
   const on = ready && call.headlight;
   headlightButton.disabled = !ready || call.headlightTimeout !== undefined;
   headlightButton.setAttribute('aria-pressed', String(Boolean(on)));
   headlightButton.setAttribute('aria-label', on ? '关闭前大灯' : '开启前大灯');
-  throttleMode.textContent = call?.connected && call.motor ? '松手停止' : ready ? '倒车灯联动' : '仅预览';
+  audioButton.disabled = !connected;
+  micButton.disabled = !connected || !call.micSender || Boolean(micOpening) || recordingMicBusy;
+  help.disabled = !connected || !call.help || call.helpTimeout !== undefined;
+  probe.disabled = !drive;
 }
+
+help.onclick = () => {
+  const active = call;
+  if (help.disabled || !active?.help || !send({ type: 'request-help', id: active.id })) return;
+  active.helpTimeout = setTimeout(() => {
+    if (call !== active) return;
+    if (!active.helpAnswered) showAudioStatus('未收到小车确认，请稍后重试。');
+    active.helpTimeout = undefined;
+    renderControls();
+  }, 5100);
+  active.helpAnswered = false;
+  renderControls();
+};
 
 headlightButton.addEventListener('click', () => {
   const active = call;
@@ -253,16 +288,28 @@ headlightButton.addEventListener('click', () => {
   send({ type: 'headlight', id: active.id, on: !active.headlight });
   active.headlightTimeout = setTimeout(() => {
     active.headlightTimeout = undefined;
-    if (call === active) renderLights();
+    if (call === active) renderControls();
   }, 2000);
-  renderLights();
+  renderControls();
 });
 
-addEventListener('blur', releaseControls);
+const modalObserver = new MutationObserver(renderControls);
+for (const modal of [qualityMenu, ...document.querySelectorAll('dialog')]) {
+  modalObserver.observe(modal, { attributes: true, attributeFilter: ['open'] });
+}
+addEventListener('blur', () => { blurred = true; renderControls(); });
+addEventListener('focus', () => { blurred = false; renderControls(); });
 function updatePageVisibility() {
-  const active = !document.hidden && hostVisible;
-  if (!active) releaseControls();
-  for (const track of micStream?.getAudioTracks() ?? []) track.enabled = active;
+  const active = pageActive();
+  if (!active) {
+    features.cancel();
+    stopMic();
+    qualityMenu.open = false;
+    if (call) call.fresh = false;
+  } else if (call) call.waitSince = performance.now();
+  renderControls();
+  recording.setVisible(active);
+  speaker.muted = !active || !wantsAudio;
   if (active) resumePlayback();
 }
 
@@ -284,7 +331,8 @@ function updateFullscreenLayout() {
 }
 
 function setExpandedVideo(expanded) {
-  for (const menu of videoMenus) menu.open = false;
+  if (recordMode) return;
+  qualityMenu.open = false;
   driveView.toggleAttribute('data-expanded', expanded);
   document.body.classList.toggle('video-expanded', expanded);
   updateFullscreenLayout();
@@ -292,6 +340,7 @@ function setExpandedVideo(expanded) {
 }
 
 fullscreenButton.addEventListener('click', async () => {
+  if (recordMode) return;
   releaseControls();
   if (driveView.hasAttribute('data-expanded')) {
     setExpandedVideo(false);
@@ -327,10 +376,9 @@ document.addEventListener('fullscreenchange', () => {
 if (portrait.addEventListener) portrait.addEventListener('change', updateFullscreenLayout);
 else portrait.addListener?.(updateFullscreenLayout);
 document.addEventListener('keydown', event => {
-  const openMenu = videoMenus.find(menu => menu.open);
-  if (event.key === 'Escape' && openMenu) {
-    openMenu.open = false;
-    openMenu.querySelector('summary').focus();
+  if (event.key === 'Escape' && qualityMenu.open) {
+    qualityMenu.open = false;
+    qualityMenu.querySelector('summary').focus();
     return;
   }
   if (event.key === 'Escape' && !document.fullscreenElement && driveView.hasAttribute('data-expanded')) {
@@ -343,35 +391,49 @@ function screen(label, detail = '') {
   status.textContent = label;
   status.toggleAttribute('data-live', !detail);
   placeholder.textContent = detail;
+  placeholder.toggleAttribute('data-loading', Boolean(detail) && !stopped);
   placeholder.hidden = !detail;
-  video.hidden = Boolean(detail);
+  resolution.hidden = Boolean(detail) || !video.videoWidth;
+  video.hidden = !video.srcObject;
 }
 
 function toggle(button, enabled, on, off) {
   button.setAttribute('aria-pressed', enabled);
+  button.setAttribute('aria-label', enabled ? on : off);
   button.querySelector('.button-label').textContent = enabled ? on : off;
 }
 
 function showAudioStatus(message = '') {
+  clearTimeout(noticeTimeout);
   audioStatus.textContent = message;
   audioStatus.hidden = !message;
+  if (message) noticeTimeout = setTimeout(() => showAudioStatus(), 4000);
 }
 
 function stopMic() {
+  micOpening?.close();
+  micOpening = undefined;
+  echoFilter?.close();
+  echoFilter = undefined;
   micStream?.getTracks().forEach(track => track.stop());
   micStream = undefined;
   toggle(micButton, false, '关闭麦克风', '开启麦克风');
+  renderControls();
+  return call?.micSender?.replaceTrack(null).catch(() => {});
 }
 
 function closeCall() {
-  enableSteering(false);
-  releaseThrottle();
+  releaseControls();
+  features.cancelProbe();
   if (call) {
     const previous = call;
     call = undefined;
     clearTimeout(previous.timeout);
     clearTimeout(previous.recovery?.timer);
     clearTimeout(previous.headlightTimeout);
+    clearTimeout(previous.helpTimeout);
+    clearInterval(previous.watch);
+    if (previous.frameId != null) video.cancelVideoFrameCallback?.(previous.frameId);
     previous.cancelIceWait?.();
     previous.peer.close();
   }
@@ -379,24 +441,20 @@ function closeCall() {
   showAudioStatus();
   video.srcObject = null;
   speaker.srcObject = null;
-  audioButton.disabled = true;
-  micButton.disabled = true;
-  renderLights();
+  renderControls();
 }
 
 function send(message) {
-  if (signal?.readyState === WebSocket.OPEN) signal.send(JSON.stringify(message));
+  if (signal?.readyState !== WebSocket.OPEN) return false;
+  signal.send(JSON.stringify(message));
+  return true;
 }
 
 function restart(active) {
   if (call !== active) return;
   if (!active.direct && active.usedEarlyAnswer && !active.connected) gatherAllOnRetry = true;
   closeCall();
-  if (active.direct) {
-    screen('正在重新连接', '直连暂未建立，稍后重试。');
-  } else {
-    screen('正在重新连接', '正在重新建立视频和语音连接…');
-  }
+  screen('正在重新连接', '正在重新建立通讯…');
   clearTimeout(retry);
   const delay = active.direct ? (directOnly ? 3500 : 150) : 1200;
   retry = setTimeout(() => send({ type: 'restart', id: active.id }), delay);
@@ -488,18 +546,26 @@ function begin({ id, iceServers, stunServers }) {
     timeout: setTimeout(() => restart(active), direct ? DIRECT_OFFER_TIMEOUT_MS : 18000),
   };
   call = active;
-  screen(direct ? '正在尝试直连' : '正在协商连接路径', '正在建立视频和语音连接…');
+  screen('正在连接', '正在建立通讯…');
 
   peer.ontrack = ({ track, receiver }) => {
     if (call !== active) return;
     if (track.kind === 'video') {
       video.hidden = false;
       video.srcObject = new MediaStream([track]);
+      if (video.requestVideoFrameCallback) {
+        const next = () => {
+          if (call !== active) return;
+          frame(active);
+          active.frameId = video.requestVideoFrameCallback(next);
+        };
+        active.frameId = video.requestVideoFrameCallback(next);
+      }
       video.play().catch(() => {});
     } else if (track.kind === 'audio') {
       if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 70;
       speaker.srcObject = new MediaStream([track]);
-      speaker.muted = !wantsAudio;
+      speaker.muted = !wantsAudio || !pageActive();
       if (wantsAudio) speaker.play().catch(() => {
         showAudioStatus('点击声音按钮恢复播放。');
       });
@@ -513,20 +579,33 @@ function begin({ id, iceServers, stunServers }) {
       active.recovery = undefined;
       active.connected = true;
       gatherAllOnRetry = false;
-      audioButton.disabled = false;
-      micButton.disabled = !active.micSender;
-      enableSteering(Boolean(active.steering));
-      renderLights();
-      if (video.hidden) screen('已连接', '正在等待摄像头画面…');
+      active.waitSince = performance.now();
+      renderControls();
+      if (!active.fresh) screen('正在连接', '正在等待摄像头画面…');
     } else if (peer.connectionState === 'failed') restart(active);
     else if (peer.connectionState === 'disconnected') {
-      enableSteering(false);
-      releaseThrottle();
       active.connected = false;
-      renderLights();
+      active.fresh = false;
+      stopMic();
+      screen('正在重连', '连接波动，正在重连…');
       waitForRecovery(active);
     }
   };
+  active.watch = setInterval(() => {
+    if (!active.connected || !pageActive() || call !== active) return;
+    const time = video.getVideoPlaybackQuality?.().totalVideoFrames ?? video.webkitDecodedFrameCount ?? video.currentTime;
+    if (!video.requestVideoFrameCallback && time !== active.playTime) {
+      active.playTime = time;
+      frame(active);
+    }
+    const age = performance.now() - Math.max(active.waitSince, active.lastFrame || 0);
+    if (age > 1300 && active.fresh) {
+      active.fresh = false;
+      renderControls();
+      screen('正在恢复画面', '连接波动，正在恢复画面…');
+    }
+    if (age > 7000) restart(active);
+  }, 200);
   send({ type: 'start', id, mode: direct ? 'direct' : 'relay', quality: preferredQuality });
 }
 
@@ -549,14 +628,20 @@ async function answer(active, sdp) {
 
 function connect() {
   if (stopped) return;
-  const socket = new WebSocket(`wss://${location.host}/p4-intercom/rtc/browser`, 'p4-v1');
+  if (!window.RTCPeerConnection) return screen('浏览器不支持', '请使用支持 WebRTC 的微信版本或 Android 版。');
+  const url = new URL('./browser', location.href);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('car', features.carId());
+  const socket = new WebSocket(url.href, 'p4-v1');
   signal = socket;
+  const handshake = setTimeout(() => { if (signal === socket) socket.close(); }, 12000);
   socket.onmessage = async ({ data }) => {
     if (signal !== socket) return;
+    clearTimeout(handshake);
     const message = JSON.parse(data);
     if (message.type === 'offline') {
       closeCall();
-      screen('小车离线', '正在等待小车上线。');
+      screen('小车离线', '小车离线，点击重试');
     } else if (message.type === 'ready') {
       clearTimeout(retry);
       begin(message);
@@ -575,19 +660,25 @@ function connect() {
         else active.candidates.push(candidate);
       } else if (message.type === 'steering-ready') {
         active.steering = true;
-        enableSteering(active.peer.connectionState === 'connected');
+        renderControls();
       } else if (message.type === 'motor-ready' && !active.motor) {
         releaseThrottle();
         active.motor = true;
-        renderLights();
+        renderControls();
       } else if (message.type === 'lights-ready') {
         active.lights = true;
-        renderLights();
+        renderControls();
+      } else if (message.type === 'help-ready') {
+        active.help = true;
+        renderControls();
+      } else if (['help-ack', 'help-unavailable'].includes(message.type) && active.helpTimeout !== undefined) {
+        active.helpAnswered = true;
+        showAudioStatus(message.type === 'help-ack' ? '小车已收到求助请求' : '小车暂时无法播报，请稍后重试。');
       } else if (message.type === 'headlight-state' && active.lights) {
         active.headlight = message.on === true;
         clearTimeout(active.headlightTimeout);
         active.headlightTimeout = undefined;
-        renderLights();
+        renderControls();
       } else if (message.type === 'video-quality' && ['sd', 'hd', 'hd-only'].includes(message.quality)) {
         active.quality = message.quality === 'sd' ? 'sd' : 'hd';
         active.standardSupported = message.quality !== 'hd-only';
@@ -596,107 +687,139 @@ function connect() {
     }
   };
   socket.onclose = ({ code }) => {
+    clearTimeout(handshake);
     if (signal !== socket || stopped) return;
     closeCall();
     clearTimeout(retry);
-    screen('等待连接', code === 4001 ? '对讲正在被另一位用户使用，稍后重试。' : '正在重新连接…');
+    screen('等待连接', code === 4001 ? '小车正在被使用，稍后重试。' : '正在重新连接…');
     retry = setTimeout(connect, code === 4001 ? 3500 : 1800);
   };
 }
 
-video.onplaying = async () => {
-  if (call && video.srcObject) {
-    const active = call;
-    if (!active.quality && video.videoWidth > 0) {
-      renderQuality(video.videoWidth === 640 && video.videoHeight === 360 ? 'sd' : 'hd');
-    }
-    screen(active.direct ? '实时画面 · P2P' : '实时画面');
-    if (active.direct) return;
-    const stats = await active.peer.getStats().catch(() => null);
-    if (!stats || call !== active || !video.srcObject) return;
-    for (const transport of stats.values()) {
-      if (transport.type !== 'transport') continue;
-      const pair = stats.get(transport.selectedCandidatePairId);
-      const local = stats.get(pair?.localCandidateId);
-      const remote = stats.get(pair?.remoteCandidateId);
-      if (!local?.candidateType || !remote?.candidateType) continue;
-      screen(local.candidateType === 'relay' || remote.candidateType === 'relay' ? '实时画面 · TURN' : '实时画面 · P2P');
-      break;
-    }
-  }
-};
+function frame(active) {
+  if (!active?.connected || call !== active || !pageActive() || !video.videoWidth ||
+      video.readyState < 2 || video.paused || !video.srcObject) return;
+  active.lastFrame = performance.now();
+  if (active.fresh) return;
+  active.fresh = true;
+  if (!active.quality) renderQuality(video.videoWidth === 640 && video.videoHeight === 360 ? 'sd' : 'hd');
+  updateResolution();
+  screen('已连接');
+  renderControls();
+}
 
-video.addEventListener('resize', () => {
-  if (!call || !video.srcObject || !video.videoWidth ||
-      (video.videoWidth === 640 && video.videoHeight === 360)) return;
-  qualityMenu.querySelector('[data-quality="hd"]').textContent = `高清 ${video.videoWidth}×${video.videoHeight}`;
-});
+function updateResolution() {
+  if (!call || !video.srcObject || !video.videoWidth) return;
+  resolution.textContent = video.videoWidth + ' × ' + video.videoHeight;
+  if (video.videoWidth !== 640 || video.videoHeight !== 360) {
+    qualityMenu.querySelector('[data-quality="hd"] small').textContent = resolution.textContent;
+  }
+}
+video.addEventListener('resize', updateResolution);
+video.addEventListener('playing', () => frame(call));
 
 audioButton.onclick = async () => {
+  const active = call;
+  if (!active?.connected) return;
   const desired = !wantsAudio;
   speaker.muted = !desired;
   if (desired) {
-    try {
-      await speaker.play();
-    } catch {
+    try { await speaker.play(); }
+    catch {
+      if (call !== active) return;
       speaker.muted = true;
-      showAudioStatus('浏览器未能开始播放声音，请重试。');
+      showAudioStatus('无法播放声音，请重试。');
       return;
     }
   }
+  if (call !== active) return;
   wantsAudio = desired;
+  speaker.muted = !desired || !pageActive();
   toggle(audioButton, desired, '关闭声音', '开启声音');
   showAudioStatus();
 };
 
 micButton.onclick = async () => {
   const active = call;
-  if (!active?.micSender) return;
-  showAudioStatus();
-  micButton.disabled = true;
+  if (!active?.micSender || micButton.disabled) return;
+  if (micStream) return stopMic();
+  const filter = micOpening = createEchoFilter();
+  const valid = () => micOpening === filter && call === active && active.connected && pageActive() && !recordingMicBusy;
+  renderControls();
   let opened;
   try {
-    if (micStream) {
-      await active.micSender.replaceTrack(null);
-      stopMic();
-    } else {
-      opened = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      if (call !== active) return;
-      const [track] = opened.getAudioTracks();
-      track.enabled = !document.hidden && hostVisible;
+    opened = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+    });
+    if (!valid()) return;
+    const output = await filter.attach(opened);
+    const [track] = output.getAudioTracks();
+    if (!valid() || !track) return;
+    try {
       await active.micSender.replaceTrack(track);
-      if (call !== active) return;
-      track.enabled = !document.hidden && hostVisible;
-      micStream = opened;
-      track.addEventListener('ended', () => {
-        if (micStream !== opened) return;
-        active.micSender.replaceTrack(null).catch(() => {});
-        stopMic();
-      }, { once: true });
-      toggle(micButton, true, '关闭麦克风', '开启麦克风');
+    } catch (error) {
+      // Some WebViews only accept the native capture track on the negotiated sender.
+      if (output === opened || !valid()) throw error;
+      filter.close();
+      await active.micSender.replaceTrack(opened.getAudioTracks()[0]);
     }
+    if (!valid()) return;
+    echoFilter = filter;
+    micStream = opened;
+    opened.getAudioTracks()[0].addEventListener('ended', () => {
+      if (micStream === opened) stopMic();
+    }, { once: true });
+    toggle(micButton, true, '关闭麦克风', '开启麦克风');
   } catch {
-    if (call === active) showAudioStatus('无法使用麦克风，请检查浏览器权限。');
+    if (valid()) showAudioStatus('无法使用麦克风，请检查录音权限。');
   } finally {
-    if (opened && opened !== micStream) opened.getTracks().forEach(track => track.stop());
-    if (call === active) micButton.disabled = false;
+    if (micOpening === filter) micOpening = undefined;
+    if (filter !== echoFilter) {
+      filter.close();
+      opened?.getTracks().forEach(track => track.stop());
+    }
+    renderControls();
   }
 };
 
-addEventListener('pagehide', ({ persisted }) => {
-  releaseControls();
-  if (persisted) return;
+function disconnect() {
   stopped = true;
-  setExpandedVideo(false);
   clearTimeout(retry);
+  features.cancel();
   closeCall();
   signal?.close();
+  signal = undefined;
+  recording.stop();
+  wantsAudio = false;
+  speaker.muted = true;
+  toggle(audioButton, false, '关闭声音', '开启声音');
+  toggle(communication, true, '重新连接', '结束通讯');
+  screen('未连接', '通讯已结束，点击重新连接');
+}
+
+function reconnect() {
+  disconnect();
+  stopped = false;
+  toggle(communication, false, '重新连接', '结束通讯');
+  screen('正在连接', '正在连接小车…');
+  connect();
+}
+
+communication.onclick = () => stopped ? reconnect() : disconnect();
+placeholder.onclick = reconnect;
+addEventListener('pagehide', ({ persisted }) => {
+  hostVisible = false;
+  updatePageVisibility();
+  if (persisted) return;
+  disconnect();
+  recording.dispose();
 });
 addEventListener('pageshow', ({ persisted }) => {
-  if (persisted) resumePlayback();
+  if (!persisted) return;
+  hostVisible = true;
+  updatePageVisibility();
+  if (!stopped && signal?.readyState !== WebSocket.OPEN) reconnect();
 });
 
-if (!window.RTCPeerConnection) screen('浏览器不支持', '请用支持 WebRTC 的浏览器打开。');
-else connect();
+renderControls();
+connect();

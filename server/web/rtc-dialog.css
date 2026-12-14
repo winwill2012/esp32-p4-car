@@ -1,0 +1,94 @@
+.control-dialog:not([open]) { display: none; }
+.control-dialog {
+  position: fixed;
+  z-index: 10;
+  inset: 0;
+  margin: auto;
+  width: min(386px, 100% - 28px);
+  height: max-content;
+  max-height: calc(var(--page-height) - 28px);
+  padding: 14px 17px 17px;
+  border: 1px solid #dae7e1;
+  border-radius: 24px;
+  background: #fcfefd;
+  color: var(--ink);
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-shadow: 0 12px 38px #133b3326;
+}
+.control-dialog::backdrop { background: rgba(0, 0, 0, .32); }
+@supports not selector(dialog:modal) {
+  .control-dialog[open] { box-shadow: 0 0 0 150vmax #0005; }
+}
+.control-dialog h2 {
+  font-size: 20px;
+  line-height: 44px;
+  margin-bottom: 12px;
+}
+.control-dialog > button {
+  border: none;
+  padding: 0;
+  position: absolute;
+  right: 17px;
+  top: 14px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #f4f8f6;
+  color: var(--muted);
+  font-size: 24px;
+  font-weight: 400;
+}
+.control-dialog .dialog-body { color: var(--muted); font-size: 15px; }
+.control-dialog .car-row {
+  display: flex;
+  align-items: center;
+  font: inherit;
+  font-weight: 600;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-height: 58px;
+  padding: 12px;
+  margin-top: 8px;
+  color: var(--ink);
+  background: #f4f8f6;
+  border: 1px solid #dae7e1;
+  border-radius: 14px;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.car-row[aria-pressed="true"] { background: #e5f4ee; border-color: #9ccdbb; }
+.car-row::after {
+  content: "";
+  flex: none;
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  border: 1px solid #aec2ba;
+}
+.car-row[aria-pressed="true"]::after {
+  background: radial-gradient(circle, var(--green) 5px, white 6px);
+  border-color: var(--green);
+}
+.car-row small {
+  flex: none;
+  margin-left: auto;
+  padding: 4px 9px;
+  color: #63726f;
+  background: #e5eaea;
+  border-radius: 20px;
+}
+.car-row .online { color: var(--green); background: #caf1df; }
+.probe-report { line-height: 1.7; white-space: pre-line; overflow-wrap: anywhere; }
+.probe-report h3 { font-size: 15px; color: var(--ink); margin-top: 14px; }
+.probe-report p { margin-top: 6px; }
+.probe-report strong {
+  display: inline-block;
+  padding: 1px 8px;
+  margin-right: 7px;
+  border-radius: 7px;
+  font-size: 14px;
+}
+.probe-report .people { color: #99470a; background: #ffebd1; }
+.probe-report .objects { color: var(--green); background: #daf3e9; }

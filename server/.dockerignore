@@ -7,4 +7,7 @@
 !web/
 !web/rtc-index.html
 !web/rtc.js
+!web/rtc-*.js
+!web/rtc-*.css
+!web/wl_car.png
 !web/style.css

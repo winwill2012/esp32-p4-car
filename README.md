@@ -15,7 +15,7 @@
 
 ```mermaid
 flowchart LR
-    Phone["Android App / H5"]
+    Phone["微联小车 Android / 微信小程序 / H5"]
     P4["ESP32-P4 小车<br/>USB 4G PPP"]
     HTTPS["Caddy<br/>HTTPS / WSS"]
     Signal["Node.js 信令与 API"]
@@ -162,9 +162,11 @@ cd android
 
 ### H5 和微信小程序
 
-手机浏览器打开 `https://PUBLIC_IP/p4-intercom/rtc/`，连接默认小车，使用视频、声音、麦克风和遥控控件。Android App、浏览器 H5 与嵌入 H5 的小程序共用默认车的同一控制会话。换客户端前先退出正在控制的页面。
+手机浏览器打开 `https://PUBLIC_IP/p4-intercom/rtc/`。首次连接默认小车，可在顶部切换车辆。每辆车同一时间只能有一个控制端，换客户端前先点「结束通讯」。
 
-小程序在微信 `web-view` 中加载 H5。自建发布需要自己的小程序 AppID 和已经在微信公众平台通过验证的 HTTPS 业务域名。在小程序「设置」粘贴该域名下的完整 `https://CONTROL_HOST/p4-intercom/rtc/` 遥控地址。 [小程序导入说明](miniprogram/README.md)
+微信小程序在「设置」中选择双摇杆、陀螺仪、仅直连和双画面录制，控制页提供灯光、对讲、画面设置、环境探测和求助。画面停滞或小车离线会禁用驾驶控件。录制由网页在本机合成，内部声音只包含控制页播放的小车音频。导出、相机和运动传感器的支持取决于微信内核及设备权限。
+
+**升级时需同步更新服务器和小程序。** 控制页来自服务器上的 `web-view` 网页。准备自己的小程序 AppID，在微信公众平台验证 HTTPS 业务域名后，在小程序「设置」粘贴 `https://CONTROL_HOST/p4-intercom/rtc/`。已有 Android 公网 IP 部署可保留现有地址，按[服务器说明](server/README.md#微信小程序与公网-ip-共用服务器)增配域名。详见[小程序导入和测试](miniprogram/README.md)。
 
 ## 常见问题
 

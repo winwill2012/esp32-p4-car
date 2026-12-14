@@ -12,6 +12,18 @@ const carIdPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 if (![DEVICE_KEY, TURN_SECRET].every(key => keyPattern.test(key ?? '')) ||
     !PUBLIC_ORIGIN || !TURN_HOST) throw new Error('Missing WebRTC service configuration');
 
+// A mini program uses a verified HTTPS domain. Android can keep using its IP
+// endpoint. Only the two explicitly configured origins may open viewer sockets.
+const viewerOrigins = new Set([PUBLIC_ORIGIN]);
+if (process.env.WEBVIEW_ORIGIN) {
+  const extra = new URL(process.env.WEBVIEW_ORIGIN);
+  if (extra.protocol !== 'https:' || extra.origin !== process.env.WEBVIEW_ORIGIN) {
+    throw new Error('WEBVIEW_ORIGIN must be a canonical HTTPS origin without a path');
+  }
+  viewerOrigins.add(extra.origin);
+}
+const socketSources = [...viewerOrigins].map(origin => origin.replace(/^http/, 'ws')).join(' ');
+
 const cars = new Map([['default', { id: 'default', name: '小车 1', key: DEVICE_KEY }]]);
 let extraCars;
 try { extraCars = JSON.parse(process.env.P4_CARS || '[]'); }
@@ -32,6 +44,11 @@ for (const entry of extraCars) {
 const assetList = [
   ['', './web/rtc-index.html', 'text/html; charset=utf-8'],
   ['rtc.js', './web/rtc.js', 'text/javascript; charset=utf-8'],
+  ...['rtc-features.js', 'rtc-tilt.js', 'rtc-recording.js', 'rtc-echo.js'].map(file =>
+    [file, './web/' + file, 'text/javascript; charset=utf-8']),
+  ['rtc-ui.css', './web/rtc-ui.css', 'text/css; charset=utf-8'],
+  ['rtc-dialog.css', './web/rtc-dialog.css', 'text/css; charset=utf-8'],
+  ['wl_car.png', './web/wl_car.png', 'image/png'],
   ['style.css', './web/style.css', 'text/css; charset=utf-8'],
 ];
 const assets = new Map(assetList.map(([route, file, type]) => [
@@ -59,11 +76,11 @@ const server = createServer((request, response) => {
   response.writeHead(200, {
     'Content-Type': type,
     'Content-Length': body.length,
-    'Cache-Control': 'no-store',
+    'Cache-Control': type === 'image/png' ? 'public, max-age=604800' : 'no-store',
     'Content-Security-Policy': "default-src 'self'; connect-src 'self' " +
-      PUBLIC_ORIGIN.replace('https:', 'wss:') +
+      socketSources +
       "; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-    'Permissions-Policy': 'microphone=(self), camera=()',
+    'Permissions-Policy': 'microphone=(self), camera=(self), accelerometer=(self), gyroscope=(self)',
     'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
   }).end(request.method === 'HEAD' ? undefined : body);
@@ -204,7 +221,7 @@ server.on('upgrade', (request, socket, head) => {
   if (isDevice) {
     const token = request.headers.authorization?.replace(/^Bearer /, '');
     car = [...cars.values()].find(entry => authorized(token, entry.key));
-  } else if (request.headers.origin === PUBLIC_ORIGIN && protocols[0] === 'p4-v1') {
+  } else if (viewerOrigins.has(request.headers.origin) && protocols[0] === 'p4-v1') {
     car = cars.get(target.searchParams.get('car') ?? 'default');
   }
   if (!car) return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');

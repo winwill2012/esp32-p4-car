@@ -1,7 +1,7 @@
 {
   "pages": ["pages/drive/drive", "pages/profile/profile"],
   "window": {
-    "navigationBarTitleText": "4G 遥控车",
+    "navigationBarTitleText": "微联小车",
     "navigationBarBackgroundColor": "#f3f7f7",
     "navigationBarTextStyle": "black",
     "backgroundColor": "#f3f7f7",

@@ -1,0 +1,662 @@
+/* Control page in the mini program WebView. Keep the dimensions in sync with NativeControlView. */
+:root {
+  --ink: #15312d;
+  --muted: #52686d;
+  --green: #086b56;
+  --light: #e0efe9;
+  --video: #0a1919;
+  --page-height: 100vh;
+  --top: env(safe-area-inset-top, 0px);
+  --bottom: env(safe-area-inset-bottom, 0px);
+  --left: env(safe-area-inset-left, 0px);
+  --right: env(safe-area-inset-right, 0px);
+  background: #f3f7f7;
+  color: var(--ink);
+  font: 14px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+@supports (height: 100dvh) {
+  :root { --page-height: 100dvh; }
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body, h1, h2, h3, p { margin: 0; }
+body { overscroll-behavior: none; -webkit-tap-highlight-color: transparent; }
+#recording-view {
+  height: var(--page-height);
+  padding: var(--top) var(--right) var(--bottom) var(--left);
+  display: flex;
+  flex-direction: column;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+:where(.toolbar, .drive-view) button, summary, #record-result button, #record-result a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: none;
+  border-radius: 12px;
+  margin: 0;
+  padding: 0 10px;
+  background: var(--light);
+  color: var(--green);
+  font-family: inherit;
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 1.3;
+  text-decoration: none;
+  white-space: nowrap;
+  touch-action: manipulation;
+  cursor: pointer;
+}
+:where(.toolbar, .drive-view) button:disabled, #record-result button:disabled { cursor: default; opacity: .55; }
+:where(.toolbar, .drive-view) button:enabled:active, summary:active, #record-result button:active {
+  filter: brightness(.88);
+}
+.button-icon {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.short-label, .full-label, .exit-fullscreen, .reconnect,
+#fullscreen[aria-pressed="true"] .enter-fullscreen,
+#communication[aria-pressed="true"] .disconnect { display: none; }
+#fullscreen[aria-pressed="true"] .exit-fullscreen, #communication[aria-pressed="true"] svg.reconnect {
+  display: block;
+}
+
+/* Toolbar and live view. */
+.toolbar {
+  display: flex;
+  align-items: center;
+  flex: 0 0 55px;
+  gap: 8px;
+  padding: 0 17px;
+}
+.toolbar img { flex: none; object-fit: contain; }
+#car-title {
+  margin-left: 1px;
+  flex: 1;
+  font-size: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#recording-view #switch-car {
+  height: 44px;
+  gap: 5px;
+  padding: 0 10px 0 11px;
+  border: 1px solid #bcded1;
+  border-radius: 22px;
+  background: #e3f2eb;
+  font-size: 15px;
+}
+#switch-car .chevron { width: 16px; height: 16px; }
+#fullscreen-shell { flex: 1; min-height: 390px; }
+.drive-view {
+  display: flex;
+  position: relative;
+  flex-direction: column;
+  height: 100%;
+  padding: 0 15px;
+}
+.view-title { display: flex; align-items: center; justify-content: space-between; flex: 0 0 47px; }
+.view-title h2 { font-size: 22px; }
+#connection {
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--muted);
+}
+#connection[data-live] { color: var(--green); }
+.screen, #phone-panel {
+  position: relative;
+  background: var(--video);
+  color: white;
+  overflow: hidden;
+}
+.screen {
+  --loader-size: clamp(22px, 56.25vw - 145px, 58px);
+  flex: none;
+  height: min(calc((100vw - var(--left) - var(--right) - 30px) * .5625), max(126px, 100% - 257px));
+  border-radius: 18px;
+}
+#phone-panel, #car-badge, #recording-view #record-toggle, #record-clock { display: none; }
+#video, #phone-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+#video { transform: scale(var(--flip-x, 1), var(--flip-y, 1)); }
+#video[data-flip-x] { --flip-x: -1; }
+#video[data-flip-y] { --flip-y: -1; }
+#recording-view #placeholder, #recording-view #phone-status {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  flex-direction: column;
+  gap: 7px;
+  border-radius: 0;
+  background: transparent;
+  color: #d2e9e3;
+  font-size: 15px;
+  white-space: pre-line;
+}
+#recording-view #placeholder[data-loading] { padding-top: var(--loader-size); }
+.loader {
+  display: none;
+  position: absolute;
+  top: 50%;
+  width: 100%;
+  height: var(--loader-size);
+  transform: translateY(calc(-50% - 13px));
+  pointer-events: none;
+}
+#placeholder[data-loading]:not([hidden]) + .loader { display: block; }
+.loader .sweep { animation: searching 1.45s linear infinite; }
+@keyframes searching { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) {
+  .loader .sweep { animation: none; }
+}
+#resolution, #audio-status, .view-badge {
+  position: absolute;
+  border-radius: 7px;
+  background: #102926b5;
+  color: white;
+  font-size: 11px;
+  font-weight: bold;
+  padding: 3px 8px;
+  pointer-events: none;
+}
+#resolution, #audio-status { left: 50%; bottom: 9px; transform: translateX(-50%); white-space: nowrap; }
+#resolution { padding: 4px 8px; }
+#recording-view #audio-status {
+  z-index: 8;
+  bottom: 66px;
+  max-width: calc(100% - 36px);
+  font: 14px/1.4 sans-serif;
+  text-align: center;
+  padding: 8px 14px;
+  background: #102926ed;
+  white-space: normal;
+}
+.tools, .actions, .controls { display: flex; gap: 6px; }
+.tools, .actions { position: absolute; right: 8px; }
+.tools { top: 8px; height: 38px; z-index: 4; }
+.actions { bottom: 8px; left: 8px; height: 42px; justify-content: space-between; pointer-events: none; }
+#recording-view .tools > button, #recording-view .actions > button, #recording-view summary {
+  height: 100%;
+  border-radius: 11px;
+  background: #263d39d5;
+  color: white;
+  pointer-events: auto;
+}
+summary::-webkit-details-marker { display: none; }
+summary::marker { content: ""; }
+#recording-view #headlight[aria-pressed="true"] { background: #f5d48c; color: #593e05; }
+.controls { flex: 0 0 47px; margin-top: 10px; }
+#recording-view .controls button { flex: 1 1 0; min-width: 0; padding: 0 4px; }
+#recording-view .controls #mic { flex-grow: 1.18; }
+#recording-view .controls button[aria-pressed="true"]:not(#communication) { color: white; background: var(--green); }
+#recording-view #communication[aria-pressed="false"], #record-result #record-delete {
+  color: #9a3939;
+  background: #f8eae8;
+}
+
+/* Use the same actual track dimensions for pointer travel and for the rendered thumb. */
+.pads {
+  display: flex;
+  flex: 1 0 100px;
+  gap: 10px;
+  max-height: 204px;
+  margin-top: 10px;
+}
+.pads > section {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  padding: 8px;
+  background: white;
+  border-radius: 15px;
+}
+.pads h2 { font-size: 15px; line-height: 22px; }
+.pads p { font-size: 11px; line-height: 17px; color: var(--muted); }
+#throttle-value { display: none; }
+.throttle:has(#throttle:not([aria-valuenow="0"])) #throttle-mode { display: none; }
+.throttle:has(#throttle:not([aria-valuenow="0"])) #throttle-value { display: inline; }
+.axis {
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  container-type: size;
+}
+.steering-track {
+  --accent: 130, 239, 227;
+  --rail: #567971;
+  --ticks: #8bb0a7;
+  --arrow: .58;
+  --grip: #d9f5e5;
+  --knob: radial-gradient(circle at 35% 32%, #a9dfca, #4e8672);
+  --ring: #a9d8cb;
+  --stick-offset: 0px;
+  flex: none;
+  position: relative;
+  width: 100%;
+  max-width: 300px;
+  aspect-ratio: 330/124;
+  border-radius: 8.8% / 23.4%;
+  background: #19352f;
+  box-shadow: inset 0 0 0 1.5px #527269;
+  touch-action: none;
+  cursor: grab;
+}
+.steering-track:active { cursor: grabbing; }
+.steering-track::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: max(44px, 100%);
+  height: max(44px, 100%);
+  transform: translate(-50%, -50%);
+}
+.throttle-track {
+  --accent: 245, 187, 112;
+  width: auto;
+  height: 100%;
+  aspect-ratio: 124/330;
+  border-radius: 23.4% / 8.8%;
+}
+@supports (width: 1cqh) {
+  .steering-track:not(.throttle-track) { max-width: 266cqh; }
+  .throttle-track { max-height: 266cqw; }
+}
+.steering-track[aria-disabled="true"] {
+  --rail: #a9bdb7;
+  --ticks: #8fa8a0;
+  --arrow: .28;
+  --grip: #91aca1;
+  --knob: radial-gradient(circle at 35% 32%, #f1f5f3, #c4d4ce);
+  --ring: #b5c7c0;
+  background: #dfe9e4;
+  box-shadow: inset 0 0 0 1.5px #adbfba;
+  cursor: default;
+}
+.stick-guide { display: block; width: 100%; height: 100%; pointer-events: none; }
+.steering-knob {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: auto;
+  height: 66.13%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  transform: translate(-50%, -50%) translateX(var(--stick-offset));
+  background: var(--knob);
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+  pointer-events: none;
+}
+.throttle-track .steering-knob {
+  width: 66.13%;
+  height: auto;
+  transform: translate(-50%, -50%) translateY(calc(0px - var(--stick-offset)));
+}
+.steering-knob::before {
+  content: "";
+  position: absolute;
+  inset: 34% 48%;
+  opacity: .6;
+  color: var(--grip);
+  background: currentColor;
+  box-shadow: .37em 0, -.37em 0;
+}
+.throttle-track .steering-knob::before { transform: rotate(90deg); }
+#tilt-panel, .tilt-mode .steering { display: none; }
+.tilt-mode #tilt-panel { display: flex; }
+#tilt-panel h2 { font-size: 14px; }
+#tilt-value { margin: 5px 0; color: var(--muted); font-size: 13px; }
+#recording-view #recenter { min-height: 40px; }
+
+/* Shared in-video controls. Only the tracks and the tilt panel intercept the video. */
+.recording-mode .pads, [data-expanded] .pads {
+  align-items: flex-end;
+  justify-content: space-between;
+  max-height: none;
+  margin: 0;
+  pointer-events: none;
+}
+.recording-mode .pads > section, [data-expanded] .pads > section {
+  flex: none;
+  background: transparent;
+  color: white;
+}
+.recording-mode .steering-track, [data-expanded] .steering-track {
+  --rail: #4e6c7190;
+  --ticks: rgba(var(--accent), .45);
+  --arrow: .65;
+  --grip: rgb(var(--accent));
+  --knob: radial-gradient(circle at 35% 32%, rgba(var(--accent), .8), #224447b5 60%, #0c1c23db);
+  --ring: rgba(var(--accent), .52);
+  background: #101c2341;
+  box-shadow: inset 0 0 0 1.5px rgba(var(--accent), .42);
+  pointer-events: auto;
+}
+.recording-mode .steering-track[aria-disabled="true"], [data-expanded] .steering-track[aria-disabled="true"] {
+  opacity: .5;
+}
+.recording-mode #tilt-panel, [data-expanded] #tilt-panel {
+  background: #1d3834d5;
+  pointer-events: auto;
+}
+.recording-mode #tilt-value, [data-expanded] .pads p, [data-expanded] #tilt-value { color: #daeee7; }
+.recording-mode #recording-view #recenter, [data-expanded] #tilt-panel #recenter {
+  background: #3b5c54d5;
+  color: white;
+}
+.recording-mode .controls .button-label, [data-expanded] .controls .button-label { display: none; }
+.recording-mode .controls .short-label:not(.reconnect), [data-expanded] #audio .short-label,
+[data-expanded] #mic .full-label,
+.recording-mode #communication[aria-pressed="true"] .reconnect { display: inline; }
+
+/* Recording stacks phone preview, car preview with controls, and the audio row. */
+.recording-mode #recording-view #record-toggle {
+  display: inline-flex;
+  height: 44px;
+  padding: 0 14px;
+  gap: 7px;
+  border-radius: 22px;
+  background: #be3045;
+  color: white;
+  font-size: 14px;
+}
+#record-toggle::before { content: ""; width: 12px; height: 12px; border-radius: 50%; background: white; }
+#record-toggle[aria-pressed="true"]::before { border-radius: 2px; }
+.recording-mode #record-clock { display: inline; color: #be3045; font: bold 13px/1.3 monospace; }
+.recording-mode #switch-car .button-label,
+.recording-mode .view-title, .recording-mode #recording-view #fullscreen, .recording-mode #resolution,
+.recording-mode .actions .button-label, .recording-mode .pads h2,
+.recording-mode #throttle-hint, .recording-mode #steering-hint { display: none; }
+.recording-mode #fullscreen-shell { min-height: 0; }
+.recording-mode #drive-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) min(56.25vw, (100% - 58px) / 1.5) 58px;
+  padding: 0;
+}
+.recording-mode #phone-panel { display: block; grid-area: 1 / 1; }
+#phone-video { object-fit: cover; }
+.view-badge { top: 7px; left: 8px; }
+.recording-mode #car-badge { display: block; top: 14px; }
+#recording-view #record-save { position: absolute; right: 8px; top: 7px; height: 40px; }
+.recording-mode .screen { --loader-size: 44px; grid-area: 2 / 1; height: auto; border-radius: 0; }
+.recording-mode .tool-row {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  display: flex;
+  height: min(40px, 25%);
+  gap: 6px;
+  z-index: 4;
+}
+.recording-mode .tools, .recording-mode .actions { position: static; height: 100%; }
+.recording-mode .actions .short-label { display: inline; }
+.recording-mode #recording-view .tool-row .tools > button,
+.recording-mode #recording-view .tool-row .actions > button,
+.recording-mode #recording-view .tool-row summary {
+  width: clamp(44px, (100vw - 100px) / 4, 64px);
+  padding: 0 4px;
+  background: #102926a6;
+  font-size: 12px;
+}
+.recording-mode .pads {
+  grid-area: 2 / 1;
+  position: relative;
+  margin: 52px 8px 8px;
+  min-height: 0;
+}
+.recording-mode .screen:has(#placeholder:not([hidden])) ~ .pads { visibility: hidden; }
+.recording-mode .pads > section { padding: 0; height: 100%; }
+.recording-mode .throttle { width: min(92px, 25vw); max-height: 142px; }
+.recording-mode .steering { width: min(158px, 40vw); max-height: 98px; }
+.recording-mode #tilt-panel { width: min(124px, 40vw); max-height: 78px; background: #10292695; }
+.recording-mode .controls { grid-area: 3 / 1; margin: 6px 10px; }
+@media (max-width: 359px) {
+  .recording-mode .toolbar { padding: 0 9px; gap: 5px; }
+  .recording-mode #car-title { font-size: 16px; }
+  .recording-mode #recording-view #switch-car { padding: 0 7px; }
+  .recording-mode #recording-view #record-toggle { padding: 0 9px; font-size: 13px; }
+}
+@media (max-width: 323px) {
+  .recording-mode .tool-row .button-label, .recording-mode .tool-row .short-label { display: none; }
+  .recording-mode .toolbar .chevron { display: none; }
+}
+
+/* If the WebView cannot lock orientation, rotate the whole viewport as one unit.
+   Touch coordinates are transformed by the matching data-rotated check in rtc.js. */
+.video-expanded { overflow: hidden; }
+.video-expanded .toolbar { display: none; }
+.video-expanded #fullscreen-shell {
+  position: fixed;
+  inset: 0;
+  z-index: 6;
+  min-height: 0;
+  background: var(--video);
+}
+.drive-view[data-expanded] {
+  --edge-left: calc(var(--left) + 12px);
+  --edge-right: calc(var(--right) + 12px);
+  --tool-top: calc(var(--top) + 7px);
+  --pad-end: calc(var(--bottom) + 10px);
+  padding: 0;
+}
+.drive-view[data-rotated] {
+  --edge-left: calc(var(--top) + 12px);
+  --edge-right: calc(var(--bottom) + 12px);
+  --tool-top: calc(var(--right) + 7px);
+  --pad-end: calc(var(--left) + 10px);
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--page-height);
+  height: 100vw;
+  transform: translate(-50%, -50%) rotate(90deg);
+}
+[data-expanded] .screen {
+  --loader-size: min(112px, 26vmin);
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  border-radius: 0;
+}
+[data-expanded] .view-title { position: absolute; top: calc(var(--tool-top) + 6px); left: var(--edge-left); z-index: 1; max-width: 28%; }
+[data-expanded] #connection {
+  height: 32px;
+  line-height: 32px;
+  color: white;
+  background: #213a34cc;
+  padding: 0 10px;
+  border-radius: 10px;
+  max-width: 100%;
+}
+[data-expanded] .view-title h2, [data-expanded] #resolution,
+#recording-view [data-expanded] #communication { display: none; }
+[data-expanded] .tools { top: var(--tool-top); right: var(--edge-right); height: 44px; }
+[data-expanded] .controls, [data-expanded] .actions {
+  position: absolute;
+  margin: 0;
+  height: 44px;
+  width: max-content;
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+}
+[data-expanded] .controls { top: var(--tool-top); }
+#recording-view [data-expanded] .controls button { min-width: 72px; padding: 0 10px; background: #263d39d5; color: white; }
+[data-expanded] .actions { gap: 8px; bottom: var(--pad-end); left: calc(50% - 45px); }
+[data-expanded] .pads {
+  position: absolute;
+  inset: calc(var(--tool-top) + 48px) var(--edge-right) var(--pad-end) var(--edge-left);
+}
+[data-expanded] .pads .throttle { width: min(134px, 45%); height: min(212px, 100%, 118px + 33.3%); }
+[data-expanded] .pads .steering, [data-expanded] .pads #tilt-panel {
+  width: min(224px, 45%);
+  height: min(168px, 100%);
+}
+@media (max-aspect-ratio: 1/1) and (max-height: 720px), (min-aspect-ratio: 1/1) and (max-width: 720px) {
+  [data-expanded] .tools .button-label, [data-expanded] #audio .short-label, [data-expanded] #mic .full-label { display: none; }
+  #recording-view [data-expanded] .tools > button, #recording-view [data-expanded] .tools summary,
+  #recording-view [data-expanded] .controls button { min-width: 44px; }
+}
+@media (max-aspect-ratio: 1/1) and (max-height: 615px), (min-aspect-ratio: 1/1) and (max-width: 615px) {
+  [data-expanded] .pads { top: calc(var(--tool-top) + 100px); }
+  [data-expanded] .pads .steering, [data-expanded] .pads #tilt-panel { width: 34%; }
+  [data-expanded] .actions { left: 50%; bottom: auto; top: calc(var(--tool-top) + 50px); }
+  #recording-view [data-expanded] #placeholder {
+    --loader-size: 56px;
+    padding-left: 27%;
+    padding-right: 34%;
+  }
+  #recording-view [data-expanded] .loader { height: 56px; left: -3.5%; }
+}
+@media (max-width: 345px) {
+  #recording-view .controls button { font-size: 12px; gap: 2px; padding: 0 2px; }
+}
+@media (max-height: 455px) and (orientation: landscape) {
+  body:not(.recording-mode, .video-expanded) .toolbar { height: 46px; flex-basis: 46px; }
+  body:not(.recording-mode, .video-expanded) #fullscreen-shell { min-height: 252px; }
+  body:not(.recording-mode, .video-expanded) .drive-view {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(280px, 1fr);
+    grid-template-rows: 47px minmax(0, 1fr);
+    gap: 0 10px;
+    padding-bottom: 8px;
+  }
+  body:not(.recording-mode, .video-expanded) .screen { grid-area: 2 / 1; height: auto; }
+  body:not(.recording-mode, .video-expanded) .pads { grid-area: 2 / 2; margin-top: 8px; }
+  body:not(.recording-mode, .video-expanded) .controls { grid-area: 1 / 2; margin: 0; }
+}
+
+/* Picture options and local recording preview. */
+.picture-layer {
+  position: fixed;
+  inset: 0;
+  padding: 14px;
+  background: rgba(0, 0, 0, .32);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.picture-menu, #record-result {
+  width: 100%;
+  max-width: 386px;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: 24px;
+  background: #fcfefd;
+  color: #173630;
+  border: 1px solid #dae7e1;
+  padding: 14px 17px 17px;
+}
+.picture-heading { display: flex; gap: 11px; align-items: center; }
+.picture-heading h2, #record-result h2 { font-size: 20px; }
+.picture-heading .button-icon {
+  color: var(--green);
+  background: #e5f4ee;
+  width: 42px;
+  height: 42px;
+  padding: 9px;
+  border-radius: 13px;
+}
+#picture-close {
+  width: 44px;
+  height: 44px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: #f4f8f6;
+  color: #4d6661;
+  font-size: 24px;
+  font-weight: 400;
+}
+.picture-menu h3 { margin: 12px 0 6px; font-size: 13px; color: #4d6661; }
+.orientation-options { display: flex; gap: 8px; }
+.orientation-options button {
+  position: relative;
+  flex: 1;
+  background: #f4f8f6;
+  color: #173630;
+  border: 1px solid #dae7e1;
+  min-height: 50px;
+  font-size: 15px;
+  padding: 9px 12px;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.orientation-options button[aria-pressed="true"] {
+  background: #e5f4ee;
+  border-color: #9ccdbb;
+  color: var(--green);
+}
+.orientation-options [data-quality] { flex-direction: column; align-items: flex-start; gap: 3px; }
+.orientation-options small, .orientation-options [data-quality]:disabled::before {
+  font-size: 12px;
+  font-weight: normal;
+  color: #4d6661;
+}
+[data-quality]:disabled small { display: none; }
+[data-quality]:disabled::before { order: 1; content: "设备不支持"; }
+#video-orientation { flex-direction: column; gap: 6px; }
+#video-orientation button::after {
+  content: "";
+  margin-left: auto;
+  width: 34px;
+  height: 20px;
+  border-radius: 10px;
+  background: radial-gradient(circle at 10px 50%, white 7px, transparent 8px), #96aaa5;
+}
+#video-orientation [aria-pressed="true"]::after {
+  background: radial-gradient(circle at 24px 50%, white 7px, transparent 8px), var(--green);
+}
+#record-result:not([open]) { display: none; }
+#record-result {
+  position: fixed;
+  inset: 0;
+  z-index: 9;
+  margin: auto;
+  width: calc(100% - 28px);
+  height: max-content;
+  max-height: calc(var(--page-height) - 28px);
+}
+#record-result::backdrop { background: rgba(0, 0, 0, .32); }
+#record-result video {
+  display: block;
+  width: 100%;
+  max-height: calc(var(--page-height) * .48);
+  margin: 12px 0;
+  border-radius: 12px;
+  background: var(--video);
+}
+#record-result p { color: var(--muted); }
+#record-result > div { display: flex; gap: 6px; margin-top: 14px; }
+#record-result button, #record-result a { flex: 1; height: 44px; padding: 0 5px; }
+#record-result #record-close { color: white; background: var(--green); }

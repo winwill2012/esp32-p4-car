@@ -1,57 +1,48 @@
 page {
   background: #f3f7f7;
-  color: #172f35;
+  color: #152e2b;
+  font-size: 16px;
+  line-height: 1.4;
 }
 
-.page {
-  min-height: 100vh;
-  box-sizing: border-box;
-  padding: 56rpx 36rpx 48rpx;
-  padding-bottom: calc(48rpx + env(safe-area-inset-bottom));
+.toolbar {
+  display: flex;
+  align-items: center;
+  height: 55px;
+  padding: 0 17px;
+  background: #f3f7f7;
+  font-size: 20px;
+  font-weight: 500;
 }
 
-.title {
-  display: block;
-  font-weight: 700;
-  font-size: 54rpx;
-  line-height: 1.25;
-}
-
-.description {
-  display: block;
-  margin-top: 20rpx;
-  color: #526970;
-  font-size: 29rpx;
-  line-height: 1.6;
+.logo {
+  width: 31px;
+  height: 31px;
+  margin-right: 9px;
 }
 
 .action {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 100%;
-  min-height: 88rpx;
-  margin: 30rpx 0 0;
-  border-radius: 16rpx;
+  box-sizing: border-box;
+  width: 100% !important;
+  min-height: 48px;
+  margin: 14px 0 0;
+  padding: 10px 12px;
   background: #086b56;
   color: #fff;
-  font-size: 32rpx;
-  font-weight: 700;
-  padding: 12rpx 20rpx;
+  border-radius: 12px;
+  font-size: 16px;
+  line-height: 1.4;
+  font-weight: 500;
 }
 
 .action::after {
   border: 0;
 }
 
-.action-icon {
-  display: inline-block;
-  width: 1.25em;
-  margin-right: .4em;
-  text-align: center;
-}
-
 .secondary {
-  color: #175145;
-  background: #e0eeeb;
+  background: #e0f0ea;
+  color: #086b56;
 }

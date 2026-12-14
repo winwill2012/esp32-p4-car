@@ -1,28 +1,73 @@
-<view class="page settings-page">
-  <view class="settings-header">
-    <text class="title">服务器配置</text>
-    <text class="config-state {{configured ? 'is-configured' : ''}}">{{configured ? '已有配置' : '未配置'}}</text>
+<page-meta page-style="{{dialog ? 'overflow:hidden' : ''}}" />
+<view class="toolbar" style="padding-top: {{statusBar}}px">
+  <image class="logo" src="/icons/wl-car.png" mode="aspectFit" aria-hidden="true"/>
+  <text>设置</text>
+</view>
+
+<view class="settings">
+  <view class="heading">连接与控制</view>
+  <view class="card">
+    <view class="row" hover-class="pressed" bindtap="openDialog" data-dialog="address" aria-role="button">
+      <view class="badge server"><image src="/icons/server.svg" aria-hidden="true"/></view>
+      <view class="labels">服务器地址</view>
+      <text class="value {{host ? '' : 'unset'}}">{{host || '点击填写'}}</text>
+      <view class="chevron"/>
+    </view>
+    <view class="divider"/>
+    <label class="row tall" for="directOnly">
+      <view class="badge route"><image src="/icons/route.svg" aria-hidden="true"/></view>
+      <view class="labels">仅 P2P 直连<view class="hint">部分移动网络可能无法直连</view></view>
+      <switch id="directOnly" data-key="directOnly" aria-label="仅 P2P 直连"
+        checked="{{profile.directOnly}}" color="#086b56" bindchange="onSwitch"/>
+    </label>
+    <view class="divider"/>
+    <view class="row" hover-class="pressed" bindtap="openDialog" data-dialog="controls" aria-role="button">
+      <view class="badge drive"><image src="/icons/drive.svg" aria-hidden="true"/></view>
+      <view class="labels">控制方式</view>
+      <text class="value">{{profile.tiltMode ? '陀螺仪' : '默认 · 双摇杆'}}</text>
+      <view class="chevron"/>
+    </view>
   </view>
 
-  <view class="access-panel">
-    <view class="field">
-      <label class="field-label" for="server">服务器域名或遥控链接</label>
-      <input id="server" class="credential" type="text" value="{{server}}" maxlength="380"
-        placeholder="https://rc.example.com" placeholder-class="credential-placeholder"
-        confirm-type="done" bindinput="onServerInput" bindconfirm="save" />
-      <text class="field-hint">使用已在微信后台验证的 HTTPS 业务域名。</text>
+  <view class="heading">视频录制</view>
+  <view class="card">
+    <block wx:for="{{recording}}" wx:key="key">
+      <view wx:if="{{index}}" class="divider"/>
+      <label class="row tall" for="{{item.key}}">
+        <view class="badge {{item.icon}}"><image src="/icons/{{item.icon}}.svg" aria-hidden="true"/></view>
+        <view class="labels">{{item.title}}<view class="hint">{{item.hint}}</view></view>
+        <switch id="{{item.key}}" data-key="{{item.key}}" aria-label="{{item.title}}"
+          checked="{{profile[item.key]}}" color="#086b56" bindchange="onSwitch"/>
+      </label>
+    </block>
+  </view>
+  <view class="footnote">在控制页点「开始录制」<view>结束后请及时保存或分享视频</view></view>
+</view>
+
+<view wx:if="{{dialog}}" class="overlay" style="padding-top: {{statusBar + 45}}px">
+  <view class="backdrop" bindtap="closeDialog"/>
+  <view class="dialog">
+    <view class="dialog-title">
+      <view class="emblem"><image src="/icons/{{dialog === 'address' ? 'server' : 'drive-green'}}.svg" aria-hidden="true"/></view>
+      <text>{{dialog === 'address' ? '服务器地址' : '控制方式'}}</text>
+      <view class="close" hover-class="pressed" bindtap="closeDialog" aria-role="button" aria-label="关闭"/>
     </view>
-    <text wx:if="{{error}}" class="error">{{error}}</text>
-  </view>
-  <view class="access-panel connection-panel">
-    <label class="connection-option" for="direct-only">
-      <view>
-        <text class="connection-label">仅 P2P 直连</text>
-        <text class="field-hint">{{directOnly ? '直连失败时会提示重试。' : '优先直连，失败后使用 TURN 中继。'}}</text>
+    <block wx:if="{{dialog === 'address'}}">
+      <label class="field-label" for="server">微信已验证的 HTTPS 业务域名</label>
+      <input id="server" class="address" type="text" value="{{server}}" maxlength="512"
+        placeholder="rc.example.com" placeholder-class="placeholder" confirm-type="done"
+        bindinput="onServerInput" bindconfirm="saveAddress"/>
+      <view wx:if="{{error}}" class="error">{{error}}</view>
+      <button class="action secondary" bindtap="paste">粘贴服务器地址</button>
+      <button class="action" bindtap="saveAddress">保存并连接</button>
+    </block>
+    <block wx:else>
+      <view wx:for="{{controls}}" wx:key="title" data-tilt="{{item.tilt}}" bindtap="selectControls"
+        class="choice {{item.tilt === profile.tiltMode ? 'selected' : ''}}" hover-class="pressed"
+        aria-role="radio" aria-checked="{{item.tilt === profile.tiltMode}}">
+        <view>{{item.title}}<view class="hint">{{item.hint}}</view></view>
+        <view class="mark"/>
       </view>
-      <switch id="direct-only" checked="{{directOnly}}" color="#086b56" bindchange="onDirectOnlyChange" />
-    </label>
+    </block>
   </view>
-  <button class="action save-action" bindtap="save"><text class="action-icon" aria-hidden="true">✓</text>保存并连接</button>
-  <text class="footnote">配置仅保存在本机，自建域名需通过微信业务域名验证。</text>
 </view>

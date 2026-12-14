@@ -56,6 +56,7 @@ if [[ -f .env ]]; then
     turn_secret=$(read_setting TURN_SECRET)
     cars=$(read_setting P4_CARS)
     deepseek_api_key=$(read_setting DEEPSEEK_API_KEY)
+    webview_origin=$(read_setting WEBVIEW_ORIGIN)
 else
     turn_local_ip=${2:-}
     if [[ -z $turn_local_ip ]] && command -v ip >/dev/null; then
@@ -80,6 +81,9 @@ if [[ -n ${cars:-} ]]; then
 fi
 if [[ -n ${deepseek_api_key:-} ]]; then
     printf 'DEEPSEEK_API_KEY=%s\n' "$deepseek_api_key" >> "$env_tmp"
+fi
+if [[ -n ${webview_origin:-} ]]; then
+    printf 'WEBVIEW_ORIGIN=%s\n' "$webview_origin" >> "$env_tmp"
 fi
 mv -f -- "$env_tmp" .env
 
