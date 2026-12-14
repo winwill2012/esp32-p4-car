@@ -8,6 +8,7 @@
 #include "esp_netif_sntp.h"
 #include "iot_usbh_cdc.h"
 #include "iot_usbh_modem.h"
+#include "lwip/ip_addr.h"
 #include "nvs_flash.h"
 #if !__has_include("config.local.h")
 #error "Copy server/setup-output/config.local.h to firmware/src/config.local.h before building."
@@ -120,6 +121,25 @@ static void cellular_start(void)
     ESP_LOGI(TAG, "Waiting for USB 4G modem on USB-A");
 }
 
+// PPP can provide zero, one or two resolvers. Do not replace carrier DNS or
+// touch a working link. lwIP will try the next slot on its own SNTP retry.
+static void add_backup_dns(void)
+{
+    esp_netif_t *netif = esp_netif_get_default_netif();
+    if (!netif || !(xEventGroupGetBits(cellular_events) & CELLULAR_READY)) return;
+    esp_netif_dns_info_t backup = {.ip = ESP_IP4ADDR_INIT(223, 5, 5, 5)};
+    for (int i = ESP_NETIF_DNS_MAIN; i <= ESP_NETIF_DNS_FALLBACK && i < CONFIG_LWIP_DNS_MAX_SERVERS; ++i) {
+        esp_netif_dns_info_t dns = {0};
+        if (esp_netif_get_dns_info(netif, i, &dns) != ESP_OK) return;
+        if (dns.ip.type == ESP_IPADDR_TYPE_V4 && dns.ip.u_addr.ip4.addr == backup.ip.u_addr.ip4.addr) return;
+        if (!ESP_IP_IS_ANY(dns.ip)) continue;
+        if (esp_netif_set_dns_info(netif, i, &backup) == ESP_OK) {
+            ESP_LOGW(TAG, "Added backup DNS in slot %d after time sync timeout", i);
+        }
+        return;
+    }
+}
+
 void app_main(void)
 {
     flash_log_start();
@@ -152,7 +172,10 @@ void app_main(void)
     );
     ESP_ERROR_CHECK(esp_netif_sntp_init(&time_config));
     while (time(NULL) < 1735689600) {
-        if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(12000)) != ESP_OK) ESP_LOGW(TAG, "Waiting for network time");
+        if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(12000)) != ESP_OK) {
+            ESP_LOGW(TAG, "Waiting for network time");
+            add_backup_dns();
+        }
     }
     ESP_LOGI(TAG, "System time synchronized");
 

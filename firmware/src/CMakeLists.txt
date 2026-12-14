@@ -11,7 +11,7 @@ idf_component_register(
     PRIV_INCLUDE_DIRS ${opus_include_dirs}
     EMBED_FILES "prompts/voice_boot.pcm" "prompts/voice_network_up.pcm"
                 "prompts/voice_server_up.pcm" "prompts/voice_disconnected.pcm"
-                "prompts/voice_help.pcm"
+                "prompts/voice_help.pcm" "prompts/voice_usb_missing.pcm"
     REQUIRES nvs_flash esp_partition esp_app_format esp_netif esp_event esp_driver_i2s esp_driver_i2c esp_driver_gpio esp_driver_isp esp_driver_ledc esp_timer mbedtls esp_psram lwip
 )
 

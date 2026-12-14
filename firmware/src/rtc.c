@@ -18,14 +18,11 @@
 #include "audio_prompt.h"
 #include "intercom.h"
 #include "connection_voice.h"
+#include "control_window.h"
 
 #define SIGNAL_CAPACITY 16384
 #define SESSION_ID_SIZE 36
-#define DRIVE_WATCHDOG_MS 450
-#define MOTOR_MAX_COMMAND_AGE_MS 750
-#define DRIVE_CLOCK_TOLERANCE_MS 250
-
-typedef enum { CONTROL_STEERING, CONTROL_MOTOR, CONTROL_REVERSE_LIGHT } drive_control_t;
+typedef enum { CONTROL_STEERING, CONTROL_MOTOR, CONTROL_REVERSE_LIGHT, CONTROL_COUNT } drive_control_t;
 
 typedef struct {
     char *data;
@@ -54,6 +51,7 @@ static char signal_buffer[SIGNAL_CAPACITY + 1];
 static char session[SESSION_ID_SIZE + 1];
 // Only this WSS start may drive the car, and only after its peer has connected.
 static char requested_session[SESSION_ID_SIZE + 1];
+static control_window_t control_windows[CONTROL_COUNT];
 static atomic_uint peer_epoch;
 static char turn_url[128], turn_user[96], turn_key[96];
 static esp_peer_ice_server_cfg_t ice_server;
@@ -146,11 +144,18 @@ static int peer_message(esp_peer_msg_t *message, void *ctx)
     return 0;
 }
 
+static void fail_peer(void)
+{
+    // Revoke control before sending a failure notification, which can block.
+    atomic_store(&peer_failed, true);
+    set_media(false);
+}
+
 static int peer_state(esp_peer_state_t state, void *ctx)
 {
     if (state <= ESP_PEER_STATE_CONNECT_FAILED) ESP_LOGI(TAG, "Peer state %d", state);
     if (state == ESP_PEER_STATE_CONNECTED) {
-        if (atomic_load(&peer_epoch) != atomic_load(&signaling_epoch)) return 0;
+        if (atomic_load(&peer_failed) || atomic_load(&peer_epoch) != atomic_load(&signaling_epoch)) return 0;
         atomic_store(&relay_attempt_pending, false);
         set_media(true);
         if (supports_steering || supports_lights) send_signal("steering-ready", NULL, 0);
@@ -159,9 +164,9 @@ static int peer_state(esp_peer_state_t state, void *ctx)
         if (supports_audio) send_signal("help-ready", NULL, 0);
     } else if (state == ESP_PEER_STATE_VIDEO_PLI_RECEIVED && supports_video) {
         camera_request_keyframe();
-    } else if (state == ESP_PEER_STATE_DISCONNECTED || state == ESP_PEER_STATE_CONNECT_FAILED) {
-        set_media(false);
-        atomic_store(&peer_failed, true);
+    } else if (state == ESP_PEER_STATE_DISCONNECTED || state == ESP_PEER_STATE_CONNECT_FAILED ||
+               state == ESP_PEER_STATE_CLOSED) {
+        fail_peer();
     }
     return 0;
 }
@@ -230,30 +235,24 @@ static void receive_drive(const char *payload, drive_control_t control)
 {
     int position, end = 0;
     long long sent_ms;
-    if (sscanf(payload, "%d %lld%n", &position, &sent_ms, &end) != 2 ||
-        payload[end] || position < -100 || position > 100) {
+    char separator;
+    if (sscanf(payload, "%4d%c%16lld%n", &position, &separator, &sent_ms, &end) != 3 ||
+        separator != ' ' || payload[end] || position < -100 || position > 100) {
         if (control == CONTROL_MOTOR) ESP_LOGW(TAG, "Invalid motor command");
         return;
     }
-    uint32_t remaining_ms = 0;
-    if (position != 0) {
-        struct timeval now;
-        gettimeofday(&now, NULL);
-        int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_usec / 1000;
-        const int64_t age_ms = now_ms - sent_ms;
-        const int max_age_ms = control == CONTROL_MOTOR ? MOTOR_MAX_COMMAND_AGE_MS : DRIVE_WATCHDOG_MS;
-        if (age_ms >= max_age_ms || age_ms < -DRIVE_CLOCK_TOLERANCE_MS) {
-            static int64_t last_warning_us;
-            const int64_t now_us = esp_timer_get_time();
-            if (control == CONTROL_MOTOR && now_us - last_warning_us >= 1000000) {
-                ESP_LOGW(TAG, "Motor command outside time window: age=%lld ms", (long long)age_ms);
-                last_warning_us = now_us;
-            }
-            return;
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    const int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_usec / 1000;
+    const int64_t now_us = esp_timer_get_time();
+    const int remaining_ms = control_valid_ms(&control_windows[control], position, sent_ms, now_ms, now_us);
+    if (remaining_ms < 0) {
+        static int64_t last_warning_us;
+        if (control == CONTROL_MOTOR && now_us - last_warning_us >= 1000000) {
+            ESP_LOGW(TAG, "Motor command expired or out of order: age=%lld ms", (long long)(now_ms - sent_ms));
+            last_warning_us = now_us;
         }
-        // Allow for cellular delivery latency without extending the local stop deadline.
-        const int64_t valid_ms = max_age_ms - (age_ms > 0 ? age_ms : 0);
-        remaining_ms = valid_ms < DRIVE_WATCHDOG_MS ? valid_ms : DRIVE_WATCHDOG_MS;
+        return;
     }
     if (control == CONTROL_STEERING) {
         if (supports_steering) steering_set(position, remaining_ms);
@@ -290,6 +289,7 @@ static void process_signal(char *text, unsigned epoch)
         int result = open_peer();
         if (result != ESP_PEER_ERR_NONE) {
             ESP_LOGW(TAG, "Start WebRTC failed: %d", result);
+            fail_peer();
             send_signal("failed", NULL, 0);
             close_peer();
         }
@@ -297,7 +297,7 @@ static void process_signal(char *text, unsigned epoch)
         if (strncmp(heading, "answer ", 7) == 0 && next) {
             esp_peer_msg_t message = { .type = ESP_PEER_MSG_TYPE_SDP, .data = (uint8_t *)next, .size = strlen(next) };
             int result = esp_peer_send_msg(peer, &message);
-            if (result != ESP_PEER_ERR_NONE) atomic_store(&peer_failed, true);
+            if (result != ESP_PEER_ERR_NONE) fail_peer();
         } else if (next && strncmp(heading, "headlight ", 10) == 0 && supports_lights &&
                    (strcmp(next, "0") == 0 || strcmp(next, "1") == 0)) {
             xSemaphoreTake(control_lock, portMAX_DELAY);
@@ -362,7 +362,7 @@ static void rtc_task(void *arg)
             }
             free(command.data);
         }
-        if (peer && atomic_exchange(&peer_failed, false)) {
+        if (peer && atomic_load(&peer_failed)) {
             send_signal("failed", NULL, 0);
             close_peer();
         }
@@ -382,6 +382,7 @@ static void change_control_session(const char *id)
 {
     atomic_fetch_add(&signaling_epoch, 1);
     if (atomic_load(&media_active)) stop_controls();
+    memset(control_windows, 0, sizeof(control_windows));
     if (id) memcpy(requested_session, id, sizeof(requested_session));
     else requested_session[0] = '\0';
 }
@@ -402,7 +403,8 @@ static bool route_signal(const char *kind, const char *id, const char *payload)
                atomic_load(&peer_epoch) == atomic_load(&signaling_epoch);
     }
     if (strcmp(kind, "answer") == 0 || strcmp(kind, "headlight") == 0) return true;
-    if (!atomic_load(&media_active) || atomic_load(&peer_epoch) != atomic_load(&signaling_epoch)) return false;
+    if (!atomic_load(&media_active) || atomic_load(&peer_failed) ||
+        atomic_load(&peer_epoch) != atomic_load(&signaling_epoch)) return false;
     if (strcmp(kind, "steer") == 0) receive_drive(payload, CONTROL_STEERING);
     else if (strcmp(kind, "drive") == 0 && supports_motor) receive_drive(payload, CONTROL_MOTOR);
     else if (strcmp(kind, "throttle") == 0 && supports_lights) receive_drive(payload, CONTROL_REVERSE_LIGHT);
@@ -490,6 +492,8 @@ esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio
     supports_motor = motor;
     supports_lights = lights;
     esp_log_level_set("AGENT", ESP_LOG_WARN);
+    // Repeated packet reports must not stall the peer loop on a slow console.
+    esp_log_level_set("PEER_DEF", ESP_LOG_WARN);
     command_queue = xQueueCreate(6, sizeof(signal_message_t));
     audio_queue = xQueueCreate(8, sizeof(encoded_audio_t));
     video_queue = xQueueCreate(1, sizeof(media_frame_t));
@@ -505,7 +509,8 @@ esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio
     const esp_websocket_client_config_t config = {
         .uri = uri, .headers = headers, .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = SIGNAL_CAPACITY, .task_stack = 6144, .network_timeout_ms = 4000,
-        .enable_close_reconnect = true, .reconnect_timeout_ms = 2000, .pingpong_timeout_sec = 30,
+        .enable_close_reconnect = true, .reconnect_timeout_ms = 2000,
+        .ping_interval_sec = 10, .pingpong_timeout_sec = 15,
     };
     signaling = esp_websocket_client_init(&config);
     if (!signaling) return ESP_ERR_NO_MEM;

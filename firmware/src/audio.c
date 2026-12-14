@@ -15,6 +15,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "audio_prompt.h"
+#include "p4_modem_recovery.h"
 #include "intercom.h"
 #include "opus.h"
 
@@ -62,6 +63,7 @@ extern const uint8_t net_start[] asm("_binary_voice_network_up_pcm_start"), net_
 extern const uint8_t server_start[] asm("_binary_voice_server_up_pcm_start"), server_end[] asm("_binary_voice_server_up_pcm_end");
 extern const uint8_t lost_start[] asm("_binary_voice_disconnected_pcm_start"), lost_end[] asm("_binary_voice_disconnected_pcm_end");
 extern const uint8_t help_start[] asm("_binary_voice_help_pcm_start"), help_end[] asm("_binary_voice_help_pcm_end");
+extern const uint8_t usb_missing_start[] asm("_binary_voice_usb_missing_pcm_start"), usb_missing_end[] asm("_binary_voice_usb_missing_pcm_end");
 typedef struct {
     const uint8_t *next;
     const uint8_t *end;
@@ -72,6 +74,7 @@ static const prompt_clip_t clips[] = {
     [AUDIO_PROMPT_SERVER_UP] = {server_start, server_end},
     [AUDIO_PROMPT_DISCONNECTED] = {lost_start, lost_end},
     [AUDIO_PROMPT_HELP] = {help_start, help_end},
+    [AUDIO_PROMPT_USB_MISSING] = {usb_missing_start, usb_missing_end},
 };
 _Static_assert(SAMPLE_RATE == 16000, "Connection prompts are recorded at 16 kHz");
 
@@ -344,6 +347,8 @@ static void playback_task(void *arg)
         audio_prompt_t prompt;
         if (clip.next == clip.end && (xQueueReceive(help_prompts, &prompt, 0) == pdPASS ||
                                      xQueueReceive(prompts, &prompt, 0) == pdPASS)) {
+            // The user may have reinserted the modem while another clip was playing.
+            if (prompt == AUDIO_PROMPT_USB_MISSING && p4_modem_usb_connected()) continue;
             clip = clips[prompt];
             ESP_LOGI(TAG, "Playing connection prompt %d", (int)prompt);
         }
@@ -355,9 +360,10 @@ static void playback_task(void *arg)
                 int16_t voice;
                 memcpy(&voice, clip.next, sizeof(voice));
                 clip.next += sizeof(voice);
-                // The assets peak below 13000. Leave headroom for live talk
-                // while including both signals in the actual speaker DMA reference.
+                // The prompts peak at 23000. Saturate loud talk instead of wrapping the mix.
                 sample = talk ? (sample * 3 / 4 + voice / 2) : voice;
+                if (sample > INT16_MAX) sample = INT16_MAX;
+                if (sample < INT16_MIN) sample = INT16_MIN;
             }
             stereo[i * 2] = stereo[i * 2 + 1] = (int16_t)sample;
         }

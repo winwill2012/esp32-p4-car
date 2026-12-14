@@ -88,7 +88,11 @@ static void cellular_health_task(void *arg)
     unsigned retry_delay = 2; // Units of 15 seconds.
     int last_server_probe = -1;
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(15000));
+        // Sample USB presence during the existing 15 s wait, without probing the network more often.
+        for (unsigned second = 0; second < 15; ++second) {
+            connection_voice_check_usb();
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
         connection_voice_check_signaling();
         unsigned current = atomic_load(&link_generation);
         if (cooldown) --cooldown;
@@ -98,7 +102,7 @@ static void cellular_health_task(void *arg)
             last_server_probe = -1;
             continue;
         }
-        if (!current) continue; // Initial registration is owned by the modem driver.
+        if (!current) continue; // The modem daemon times out PPP even without a first link event.
         if (rtc_signaling_recent()) {
             failures = 0;
             cooldown = 0;
@@ -129,9 +133,9 @@ static void cellular_health_task(void *arg)
         }
         if (current != atomic_load(&link_generation) || rtc_signaling_recent()) continue;
         if (++failures < 2) continue;
-        ESP_LOGW("cellular", "PPP link unavailable on repeated checks; requesting redial");
-        p4_modem_request_redial();
         failures = 0;
+        if (!p4_modem_request_redial()) continue;
+        ESP_LOGW("cellular", "PPP link unavailable on repeated checks; requesting redial");
         cooldown = retry_delay;
         if (retry_delay < 16) retry_delay *= 2;
     }

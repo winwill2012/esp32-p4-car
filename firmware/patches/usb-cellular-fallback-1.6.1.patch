@@ -34,7 +34,7 @@
  
  // ------------------------------------------------- Forward Declare ---------------------------------------------------
  
-@@ -1364,6 +1377,50 @@
+@@ -1364,6 +1377,73 @@
      return ret;
  }
  
@@ -64,6 +64,11 @@
 +
 +// Three distinct failed attempts within 30 s; a stable link or isolated replug
 +// does not consume a permanent retry. Only the V3.2 cellular HS core uses this.
++#ifdef P4_USB_FULL_SPEED
++#define P4_USB_FS_AT_BOOT true
++#else
++#define P4_USB_FS_AT_BOOT false
++#endif
 +#define P4_USB_FAILURE_LIMIT 3U
 +static void p4_record_link_failure(port_t *port, int64_t now_us)
 +{
@@ -82,16 +87,35 @@
 +    }
 +}
 +
++// The enum task has retired EP0. A disconnect pending in the ISR takes
++// priority. No device class or other endpoint may have claimed this port.
++bool p4_usb_prepare_enum_retry(void *root_port)
++{
++    port_t *port = root_port;
++    HCD_ENTER_CRITICAL();
++    const bool retry = port->hal->constant_config.hsphy_type &&
++                       port->state == HCD_PORT_STATE_ENABLED && port->flags.conn_dev_ena &&
++                       !port->flags.event_pending && !port->flags.cmd_processing &&
++                       port->num_pipes_idle == 1 && port->num_pipes_queued == 0;
++    if (retry && port->watch_short_hs) {
++        p4_record_link_failure(port, esp_timer_get_time());
++        port->watch_short_hs = false; // Do not also count a disconnect during retry.
++    }
++    HCD_EXIT_CRITICAL();
++    return retry;
++}
++
  static esp_err_t _port_cmd_reset(port_t *port)
  {
      esp_err_t ret;
-@@ -1398,6 +1455,13 @@
+@@ -1398,6 +1478,14 @@
      port->state = HCD_PORT_STATE_RESETTING;
  
      // Place the bus into the reset state. If the port was previously enabled, a disabled event will occur after this
 +    port->watch_short_hs = false;
 +    port->root_air780e = false; // The next enumeration will identify the new attachment.
-+    if (port->hs_failures >= P4_USB_FAILURE_LIMIT || port->fs_after_at_recovery) {
++    if ((P4_USB_FS_AT_BOOT && port->hal->constant_config.hsphy_type) ||
++        port->hs_failures >= P4_USB_FAILURE_LIMIT || port->fs_after_at_recovery) {
 +        // HCFG.FSLSSupp must be set before the HS chirp on the same UTMI PHY.
 +        usb_dwc_ll_hcfg_set_fsls_supp_only(port->hal->dev);
 +        port->fs_applied = true;
@@ -99,7 +123,7 @@
      usb_dwc_hal_port_toggle_reset(port->hal, true);
      HCD_EXIT_CRITICAL();
      vTaskDelay(pdMS_TO_TICKS(RESET_HOLD_MS));
-@@ -1433,7 +1497,12 @@
+@@ -1433,7 +1521,12 @@
      usb_dwc_hal_port_periodic_enable(port->hal);    // Enable periodic scheduling
  
      ret = ESP_OK;
@@ -112,7 +136,7 @@
      _port_reset_all_pipes(port);
  exit:
      return ret;
-@@ -1656,6 +1725,9 @@
+@@ -1656,6 +1749,9 @@
          _calculate_fifo_from_bias(port_obj, port_obj->hal);
      }
  
@@ -122,7 +146,7 @@
      esp_intr_enable(port_obj->isr_hdl);
      *port_hdl = (hcd_port_handle_t)port_obj;
      ESP_LOGD(HCD_DWC_TAG, "FIFO config lines: RX=%" PRIu32 ", PTX=%" PRIu32 ", NPTX=%" PRIu32,
-@@ -1697,6 +1769,7 @@
+@@ -1697,6 +1793,7 @@
                          && port->task_waiting_port_notif == NULL,
                          ESP_ERR_INVALID_STATE);
      s_port_inited[port->periph_idx] = false;
@@ -130,7 +154,7 @@
      esp_intr_disable(port->isr_hdl);
      HCD_EXIT_CRITICAL();
  
-@@ -1713,6 +1786,7 @@
+@@ -1713,6 +1810,7 @@
      port_t *port = (port_t *)port_hdl;
      xSemaphoreTake(port->port_mux, portMAX_DELAY);
      HCD_ENTER_CRITICAL();
@@ -138,7 +162,7 @@
      if (s_port_inited[port->periph_idx] && !port->flags.event_pending) { // Port events need to be handled first before issuing a command
          port->flags.cmd_processing = 1;
          switch (command) {
-@@ -1721,6 +1795,7 @@
+@@ -1721,6 +1819,7 @@
              break;
          }
          case HCD_PORT_CMD_POWER_OFF: {
@@ -146,7 +170,7 @@
              ret = _port_cmd_power_off(port);
              break;
          }
-@@ -1738,6 +1813,9 @@
+@@ -1738,6 +1837,9 @@
          }
          case HCD_PORT_CMD_DISABLE: {
              ret = _port_cmd_disable(port);
@@ -156,7 +180,7 @@
              break;
          }
  #ifdef AUTO_PM_LIGHT_SLEEP
-@@ -1749,8 +1827,17 @@
+@@ -1749,8 +1851,19 @@
          }
          port->flags.cmd_processing = 0;
      }
@@ -165,7 +189,9 @@
      HCD_EXIT_CRITICAL();
      xSemaphoreGive(port->port_mux);
 +    if (notify_limit) {
-+        if (after_at_recovery) {
++        if (P4_USB_FS_AT_BOOT) {
++            ESP_LOGI("p4_usb", "Cellular USB full speed selected by configuration");
++        } else if (after_at_recovery) {
 +            ESP_LOGW("p4_usb", "Air780E USB limited to full speed after AT recovery");
 +        } else {
 +            ESP_LOGW("p4_usb", "Cellular USB limited to full speed after repeated link failures");
@@ -174,7 +200,7 @@
      return ret;
  }
  
-@@ -1794,8 +1881,16 @@
+@@ -1794,8 +1907,16 @@
              break;
          }
          case HCD_PORT_EVENT_DISCONNECTION:
@@ -218,3 +244,222 @@
      ESP_LOGD(USBH_TAG, "New device %d", dev_obj->constant.address);
      usbh_event_data_t event_data = {
          .event = USBH_EVENT_NEW_DEV,
+--- a/hub.c
++++ b/hub.c
+@@ -18,6 +18,9 @@
+ #include "hcd.h"
+ #include "hub.h"
+ #include "usbh.h"
++#include "p4_usb_recovery.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
+
+ #if ENABLE_USB_HUBS
+ #include "ext_hub.h"
+@@ -42,6 +45,9 @@
+ #define PORT_REQ_RECOVER                            BIT1
+ #define PORT_REQ_SUSPEND                            BIT2
+ #define PORT_REQ_RESUME                             BIT3
++#define PORT_REQ_REENUMERATE                        BIT5
++#define P4_ENUM_RETRY_LIMIT                         5U
++#define P4_ENUM_RETRY_DELAY_MS                      250
+ #ifdef AUTO_PM_LIGHT_SLEEP
+ #define PORT_REQ_EXIT_LIGHT_SLEEP                   BIT4
+ #endif // AUTO_PM_LIGHT_SLEEP
+@@ -81,6 +87,7 @@
+ struct dev_tree_node_s {
+     TAILQ_ENTRY(dev_tree_node_s) tailq_entry;   /**< Entry for the device tree node object tailq */
+     unsigned int uid;                           /**< Device's unique ID */
++    bool enum_failed;                           /**< Recycle EP0 before resetting this root port */
+     ext_hub_handle_t parent;                    /**< Device's parent context (NULL for root hub ports, ext_hub_handle_t for external hub ports) */
+     uint8_t port_num;                           /**< Device's parent port number */
+     hcd_port_handle_t root_port_hdl;            /**< Root port handle this device ultimately hangs off */
+@@ -95,6 +102,7 @@
+     } constant;
+     struct {
+         unsigned int reqs;
++        unsigned int enum_retries;                  /**< Reset only by a new physical connection */
+         root_port_state_t state;                    /**< Root port state */
+     } dynamic;
+ } root_hub_port_t;
+@@ -439,6 +447,28 @@
+ #endif // ENABLE_USB_HUBS
+
+ // ---------------------- Handlers -------------------------
++// A retry must create a fresh device using the newly negotiated speed.
++// In particular, a pipe allocated for HS cannot be reused after FS fallback.
++static void root_port_enumerate(root_hub_port_t *root_hub_port)
++{
++    hcd_port_handle_t hdl = root_hub_port->constant.hdl;
++    if (hcd_port_command(hdl, HCD_PORT_CMD_RESET) != ESP_OK) {
++        ESP_LOGE(HUB_DRIVER_TAG, "Root port reset failed");
++        return;
++    }
++    ESP_LOGD(HUB_DRIVER_TAG, "Root port reset");
++    usb_speed_t speed;
++    if (hcd_port_get_speed(hdl, &speed) != ESP_OK ||
++            dev_tree_node_new(NULL, root_hub_port->constant.index, speed) != ESP_OK) {
++        ESP_LOGE(HUB_DRIVER_TAG, "Failed to add new device");
++        hcd_port_command(hdl, HCD_PORT_CMD_DISABLE);
++        return;
++    }
++    HUB_DRIVER_ENTER_CRITICAL();
++    root_hub_port->dynamic.state = ROOT_PORT_STATE_ENABLED;
++    HUB_DRIVER_EXIT_CRITICAL();
++}
++
+ static void root_port_handle_events(root_hub_port_t *root_hub_port)
+ {
+     hcd_port_handle_t root_port_hdl = root_hub_port->constant.hdl;
+@@ -448,30 +478,10 @@
+         // Nothing to do
+         break;
+     case HCD_PORT_EVENT_CONNECTION: {
+-        if (hcd_port_command(root_port_hdl, HCD_PORT_CMD_RESET) != ESP_OK) {
+-            ESP_LOGE(HUB_DRIVER_TAG, "Root port reset failed");
+-            goto reset_err;
+-        }
+-        ESP_LOGD(HUB_DRIVER_TAG, "Root port reset");
+-        usb_speed_t speed;
+-        if (hcd_port_get_speed(root_port_hdl, &speed) != ESP_OK) {
+-            goto new_dev_err;
+-        }
+-
+-        if (dev_tree_node_new(NULL, root_hub_port->constant.index, speed) != ESP_OK) {
+-            ESP_LOGE(HUB_DRIVER_TAG, "Failed to add new device");
+-            goto new_dev_err;
+-        }
+-
+-        // Change Port state
+         HUB_DRIVER_ENTER_CRITICAL();
+-        root_hub_port->dynamic.state = ROOT_PORT_STATE_ENABLED;
++        root_hub_port->dynamic.enum_retries = 0;
+         HUB_DRIVER_EXIT_CRITICAL();
+-        break;
+-new_dev_err:
+-        // We allow this to fail in case a disconnect/port error happens while disabling.
+-        hcd_port_command(root_port_hdl, HCD_PORT_CMD_DISABLE);
+-reset_err:
++        root_port_enumerate(root_hub_port);
+         break;
+     }
+     case HCD_PORT_EVENT_DISCONNECTION:
+@@ -546,6 +556,18 @@
+     root_hub_port->dynamic.reqs = 0;
+     HUB_DRIVER_EXIT_CRITICAL();
+
++    if (port_reqs == PORT_REQ_REENUMERATE) {
++        // No lock or device reference is held across the debounce interval.
++        vTaskDelay(pdMS_TO_TICKS(P4_ENUM_RETRY_DELAY_MS));
++        HUB_DRIVER_ENTER_CRITICAL();
++        const bool retry = root_hub_port->dynamic.state == ROOT_PORT_STATE_POWERED &&
++                           root_hub_port->dynamic.reqs == 0;
++        HUB_DRIVER_EXIT_CRITICAL();
++        if (retry && hcd_port_get_state(root_port_hdl) == HCD_PORT_STATE_ENABLED) {
++            root_port_enumerate(root_hub_port);
++        }
++        return;
++    }
+     if (port_reqs & PORT_REQ_DISABLE) {
+         ESP_LOGD(HUB_DRIVER_TAG, "Disabling root port %d",  root_hub_port->constant.index);
+         // We allow this to fail in case a disconnect/port error happens while disabling.
+@@ -663,14 +685,31 @@
+ #endif // AUTO_PM_LIGHT_SLEEP
+ }
+
+-static esp_err_t root_port_recycle(root_hub_port_t *root_hub_port)
+-{
++static esp_err_t root_port_recycle(root_hub_port_t *root_hub_port, bool enum_failed)
++{
++    unsigned int attempt = 0;
+     // Device is free, we can now request its port be recycled
+     hcd_port_state_t port_state = hcd_port_get_state(root_hub_port->constant.hdl);
+     HUB_DRIVER_ENTER_CRITICAL();
++    // The modem may also have requested a controlled USB power cycle.
++    if (enum_failed && port_state == HCD_PORT_STATE_NOT_POWERED) {
++        HUB_DRIVER_EXIT_CRITICAL();
++        return ESP_OK;
++    }
+     // How the port is recycled will depend on the port's state
+     switch (port_state) {
+     case HCD_PORT_STATE_ENABLED:
++        if (enum_failed && root_hub_port->dynamic.state == ROOT_PORT_STATE_ENABLED &&
++                root_hub_port->dynamic.reqs == 0) {
++            // Device and EP0 are already free. An unplug from now on must
++            // take the no-device recovery path, even after retry exhaustion.
++            root_hub_port->dynamic.state = ROOT_PORT_STATE_POWERED;
++            attempt = ++root_hub_port->dynamic.enum_retries;
++            root_hub_port->dynamic.reqs = attempt <= P4_ENUM_RETRY_LIMIT ?
++                                          PORT_REQ_REENUMERATE : PORT_REQ_DISABLE;
++            break;
++        }
++        // fall through
+     case HCD_PORT_STATE_SUSPENDED:
+         root_hub_port->dynamic.reqs |= PORT_REQ_DISABLE;
+         break;
+@@ -692,6 +731,11 @@
+     }
+     HUB_DRIVER_EXIT_CRITICAL();
+
++    if (attempt > P4_ENUM_RETRY_LIMIT) {
++        ESP_LOGE("p4_usb", "Cellular USB enumeration retries exhausted");
++    } else if (attempt) {
++        ESP_LOGW("p4_usb", "Cellular USB enumeration failed, retry %u/%u", attempt, P4_ENUM_RETRY_LIMIT);
++    }
+     p_hub_driver_obj->constant.proc_req_cb(USB_PROC_REQ_SOURCE_HUB, false, p_hub_driver_obj->constant.proc_req_cb_arg);
+
+     return ESP_OK;
+@@ -1165,7 +1209,7 @@
+         // Root Hub Ports
+         root_hub_port_t *root_hub_port = (root_hub_port_t *)hcd_port_get_context(dev_tree_node->root_port_hdl);
+         HUB_DRIVER_CHECK(root_hub_port != NULL, ESP_ERR_NOT_FOUND);
+-        ret = root_port_recycle(root_hub_port);
++        ret = root_port_recycle(root_hub_port, dev_tree_node->enum_failed);
+     } else {
+ #if ENABLE_USB_HUBS
+         ret = ext_hub_port_recycle(dev_tree_node->parent, dev_tree_node->port_num);
+@@ -1242,6 +1286,22 @@
+ #endif // ENABLE_USB_HUBS
+     }
+     return ret;
++}
++
++// Runs on the USB host library task, after the enumerator closed its
++// only handle. Defer retry until USBH_EVENT_DEV_FREE has recycled the node.
++bool p4_hub_retry_enum(unsigned int uid)
++{
++    dev_tree_node_t *node = dev_tree_node_get_by_uid(uid);
++    if (!node || node->parent || !p4_usb_prepare_enum_retry(node->root_port_hdl)) {
++        return false;
++    }
++    node->enum_failed = true;
++    if (usbh_devs_remove(uid) != ESP_OK) {
++        node->enum_failed = false;
++        return false;
++    }
++    return true;
+ }
+
+ esp_err_t hub_node_disable(unsigned int node_uid)
+--- a/usb_host.c
++++ b/usb_host.c
+@@ -20,6 +20,7 @@
+ #include "esp_bit_defs.h"
+ #include "hub.h"
+ #include "enum.h"
++#include "p4_usb_recovery.h"
+ #include "usbh.h"
+ #include "hcd.h"
+ #include "esp_private/usb_phy.h"
+@@ -493,6 +494,11 @@
+         ESP_ERROR_CHECK(usbh_devs_new_dev_event(event_data->dev_hdl));
+         break;
+     case ENUM_EVENT_CANCELED: {
++        // Never retry a filter rejection, user cancel or unplug.
++        if (event_data->cancel_reason == ENUM_CANCEL_REASON_ERROR &&
++                p4_hub_retry_enum(event_data->node_uid)) {
++            break;
++        }
+         esp_err_t ret = hub_node_disable(event_data->node_uid);
+         // Filter rejected devices are not visible to users, so remove their device object after disabling the port.
+         if (event_data->cancel_reason == ENUM_CANCEL_REASON_FILTER_REJECTED) {

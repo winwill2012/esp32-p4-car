@@ -28,6 +28,7 @@
 #define STANDARD_HEIGHT 360
 #define STANDARD_BITRATE 1100000
 #define HD_BITRATE 2400000
+#define HD_START_BITRATE 1500000
 #define FALLBACK_HD_BITRATE 2200000
 #define FRAME_INTERVAL_US (1000000 / VIDEO_FPS)
 #define VIDEO_GOP 16
@@ -112,8 +113,7 @@ void camera_receiver_bandwidth(uint32_t bps)
 static uint32_t next_video_bitrate(uint32_t current, uint32_t ceiling)
 {
     uint32_t estimate = atomic_load(&receiver_bandwidth);
-    if (!estimate) return ceiling;
-    uint32_t target = estimate / 10 * 8;
+    uint32_t target = estimate ? estimate / 10 * 8 : ceiling;
     if (target < 200000) target = 200000;
     if (target > ceiling) target = ceiling;
     if (target < current - current / 12) return target;
@@ -486,6 +486,12 @@ static void camera_task(void *arg)
                 active_config.rc.bitrate = STANDARD_BITRATE;
                 active_config.rc.qp_min = 20;
             }
+            // The first receiver estimate can take several seconds over LTE.
+            // Avoid filling the uplink with the first GOP before feedback arrives.
+            bitrate_ceiling = active_config.rc.bitrate;
+            if (bitrate_ceiling > HD_START_BITRATE) {
+                active_config.rc.bitrate = HD_START_BITRATE;
+            }
             if (esp_h264_enc_hw_new(&active_config, &encoder) != ESP_H264_ERR_OK ||
                 esp_h264_enc_open(encoder) != ESP_H264_ERR_OK) {
                 if (encoder) esp_h264_enc_del(encoder);
@@ -496,8 +502,8 @@ static void camera_task(void *arg)
             }
             encoder_standard = standard;
             esp_h264_enc_hw_get_param_hd(encoder, &hardware_params);
-            active_bitrate = bitrate_ceiling = active_config.rc.bitrate;
-            next_bitrate_update = 0;
+            active_bitrate = active_config.rc.bitrate;
+            next_bitrate_update = esp_timer_get_time() + 1000000;
             keyframe_interval = VIDEO_GOP;
             last_keyframe = 0;
             ESP_LOGI(TAG, "Streaming H.264 %ux%u at %lu bit/s",

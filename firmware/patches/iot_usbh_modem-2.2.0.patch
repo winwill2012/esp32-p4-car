@@ -346,7 +346,7 @@
  }
  
  static void _modem_daemon_task(void *param)
-@@ -174,17 +275,43 @@
+@@ -174,17 +275,54 @@
      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
      esp_err_t ret = ESP_OK;
  
@@ -357,13 +357,13 @@
 +    TickType_t last_cycle = xTaskGetTickCount() - cycle_interval;
 +    bool recover_air780e = false;
 +    const EventBits_t changes = MODEM_ATTACHED_BIT | MODEM_DETACHED_BIT;
++    const EventBits_t events = changes | MODEM_REDIAL_BIT | MODEM_NEW_STAGE_BIT | MODEM_DESTROY_BIT;
++    unsigned ipv4_timeout_s = 60;
      g_modem_board->modem_stage = STAGE_DTE_LOSS;
      while (true) {
          /********************************** handle external event *********************************************************/
 -        EventBits_t bits = xEventGroupWaitBits(g_modem_board->evt_hdl, (MODEM_NEW_STAGE_BIT | MODEM_DESTROY_BIT), pdTRUE, pdFALSE, portMAX_DELAY);
-+        EventBits_t bits = xEventGroupWaitBits(g_modem_board->evt_hdl,
-+                                               changes | MODEM_REDIAL_BIT | MODEM_NEW_STAGE_BIT | MODEM_DESTROY_BIT,
-+                                               pdTRUE, pdFALSE, wait);
++        EventBits_t bits = xEventGroupWaitBits(g_modem_board->evt_hdl, events, pdTRUE, pdFALSE, wait);
 +        wait = portMAX_DELAY;
          if (bits & MODEM_DESTROY_BIT) {
              break; // destroy task
@@ -371,11 +371,22 @@
  
          /************************************ Processing stage **********************************/
 +        iot_eth_driver_t *dte_drv = g_modem_board->dte_drv;
-+        bool redial = (bits & MODEM_REDIAL_BIT) && g_modem_board->modem_stage == STAGE_RUNNING;
-+        if ((bits & changes) || redial) {
-+            EventBits_t previous = xEventGroupClearBits(g_modem_board->evt_hdl, MODEM_HAD_IP_BIT);
-+            recover_air780e = redial && !(bits & changes) && g_modem_board->is_air780e &&
-+                              (previous & MODEM_HAD_IP_BIT);
++        bool running = g_modem_board->modem_stage == STAGE_RUNNING;
++        bool redial = running && (bits & MODEM_REDIAL_BIT) && (bits & MODEM_HAD_IP_BIT);
++        // WaitBits also returns unrelated status bits. Only a silent, still attached
++        // PPP attempt may time out; leave SIM checks and registration to their own stages.
++        bool expired = running && !(bits & (events | MODEM_HAD_IP_BIT)) && esp_modem_dte_is_connected(dte_drv);
++        if ((bits & changes) || redial || expired) {
++            if (expired) {
++                // An IP or hotplug notification may have won the race with the timer.
++                if (xEventGroupGetBits(g_modem_board->evt_hdl) & (events | MODEM_HAD_IP_BIT)) continue;
++                ESP_LOGW(TAG, "PPP IPv4 timeout after %u seconds; requesting redial", ipv4_timeout_s);
++                if (ipv4_timeout_s < 240) ipv4_timeout_s *= 2;
++            } else {
++                xEventGroupClearBits(g_modem_board->evt_hdl, MODEM_HAD_IP_BIT);
++                ipv4_timeout_s = 60;
++            }
++            recover_air780e = redial && !(bits & changes) && g_modem_board->is_air780e;
 +            if (bits & changes) g_modem_board->is_air780e = false;
 +            // Hotplug is consumed here so an in-flight AT operation cannot overwrite a new attachment.
 +            if (g_modem_board->modem_stage == STAGE_RUNNING || g_modem_board->modem_stage == STAGE_STOP_PPP) {
@@ -384,7 +395,7 @@
 +                esp_modem_dte_on_stage_changed(dte_drv, IOT_ETH_LINK_DOWN);
 +            }
 +            g_modem_board->modem_stage = esp_modem_dte_is_connected(dte_drv) ? STAGE_SYNC : STAGE_DTE_LOSS;
-+        } else if (!bits && g_modem_board->modem_stage == STAGE_ERROR) {
++        } else if (!(bits & events) && g_modem_board->modem_stage == STAGE_ERROR) {
 +            g_modem_board->modem_stage = esp_modem_dte_is_connected(dte_drv) ? STAGE_SYNC : STAGE_DTE_LOSS;
 +        }
          ESP_LOGI(TAG, "Handling stage = %s", MODEM_STAGE_STR(g_modem_board->modem_stage));
@@ -392,7 +403,7 @@
  
          if (g_modem_board->modem_stage == STAGE_IDLE) {
              xEventGroupSetBits(g_modem_board->evt_hdl, MODEM_IDLE_BIT); // set idle bit
-@@ -195,13 +322,20 @@
+@@ -195,13 +333,20 @@
          switch (g_modem_board->modem_stage) {
          case STAGE_DTE_LOSS:
              ESP_LOGI(TAG, "Modem DTE loss, ...");
@@ -416,7 +427,7 @@
              ESP_GOTO_ON_ERROR(ret, _ppp_abort, TAG, "Modem sync failed!");
              if (g_modem_board->auto_connect) {
                  ESP_LOGI(TAG, "Modem auto connect enabled, starting PPP...");
-@@ -211,9 +345,9 @@
+@@ -211,9 +356,9 @@
              }
              goto _stage_succeed;
              break;
@@ -428,7 +439,7 @@
              /**
               * When the ppp netif is stopped, the 4G module may take some time to process the termination of the PPP connection.
               * Some modules may return to command mode automatically, while others may require an explicit AT command to exit PPP mode.
-@@ -239,38 +373,47 @@
+@@ -239,38 +384,47 @@
          case STAGE_START_PPP: {
              at_handle_t at_parser = esp_modem_dte_get_atparser(g_modem_board->dte_drv);
              ESP_LOGI(TAG, "Check SIM card state...");
@@ -487,7 +498,12 @@
  _ppp_abort:
              g_modem_board->modem_stage = STAGE_ERROR;
              xEventGroupSetBits(g_modem_board->evt_hdl, MODEM_NEW_STAGE_BIT);
-@@ -281,7 +424,10 @@
+@@ -279,9 +433,15 @@
+         case STAGE_RUNNING:
+             ESP_LOGI(TAG, "Modem is running");
++            if (!(xEventGroupGetBits(g_modem_board->evt_hdl) & MODEM_HAD_IP_BIT)) {
++                wait = pdMS_TO_TICKS(ipv4_timeout_s * 1000U);
++            }
              break;
  
          case STAGE_ERROR:
@@ -499,7 +515,7 @@
              break;
          default:
              assert(0); //no stage get in here
-@@ -370,6 +516,10 @@
+@@ -370,6 +530,10 @@
      };
      esp_netif_ppp_set_params(g_modem_board->ppp_netif, &ppp_config);
  
@@ -510,7 +526,7 @@
      usbh_modem_ppp_auto_connect(true); // enable auto connect by default
  
      /* Create Modem Daemon task */
-@@ -380,6 +530,9 @@
+@@ -380,6 +544,9 @@
      return ESP_OK;
  
  err:
@@ -520,7 +536,7 @@
      if (g_modem_board->glue) {
          iot_eth_del_netif_glue(g_modem_board->glue);
      }
-@@ -406,12 +559,13 @@
+@@ -406,12 +573,13 @@
      if (g_modem_board->modem_stage == STAGE_RUNNING) {
          usbh_modem_ppp_stop();
      }
@@ -537,7 +553,7 @@
      vEventGroupDelete(g_modem_board->evt_hdl);
      modem_board_clear_pdp_context_config();
      free(g_modem_board);
-@@ -419,6 +573,24 @@
+@@ -419,6 +587,30 @@
      return ESP_OK;
  }
  
@@ -546,11 +562,17 @@
 +    if (g_modem_board) xEventGroupSetBits(g_modem_board->evt_hdl, MODEM_HAD_IP_BIT);
 +}
 +
-+void p4_modem_request_redial(void)
++bool p4_modem_usb_connected(void)
 +{
-+    if (g_modem_board && g_modem_board->modem_stage == STAGE_RUNNING) {
-+        xEventGroupSetBits(g_modem_board->evt_hdl, MODEM_REDIAL_BIT);
-+    }
++    return g_modem_board && esp_modem_dte_is_connected(g_modem_board->dte_drv);
++}
++
++bool p4_modem_request_redial(void)
++{
++    // A close event from the previous session must not preempt the next negotiation.
++    if (!p4_modem_usb_connected() || !(xEventGroupGetBits(g_modem_board->evt_hdl) & MODEM_HAD_IP_BIT)) return false;
++    xEventGroupSetBits(g_modem_board->evt_hdl, MODEM_REDIAL_BIT);
++    return true;
 +}
 +
 +bool p4_modem_has_online_at(void)
