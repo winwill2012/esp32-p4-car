@@ -8,7 +8,8 @@
   <view class="empty-card">
     <view class="title">{{error ? '无法打开控制页' : (configured ? '正在连接' : '尚未设置服务器')}}</view>
     <view class="description">{{error || (configured ? '正在打开小车视角…' : '请在「设置」里填写服务器地址，然后就能查看小车视角并遥控小车。')}}</view>
-    <button wx:if="{{error}}" class="action" bindtap="retry">重新连接</button>
+    <button wx:if="{{error && ipAddress}}" class="action" bindtap="copyAddress">复制浏览器链接</button>
+    <button wx:if="{{error && !browserOnly}}" class="action {{ipAddress ? 'secondary' : ''}}" bindtap="retry">重新连接</button>
     <button wx:if="{{!configured || error}}" class="action {{error ? 'secondary' : ''}}" bindtap="openProfile">设置服务器</button>
   </view>
 </view>

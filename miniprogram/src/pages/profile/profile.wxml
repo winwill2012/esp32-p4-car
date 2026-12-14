@@ -53,13 +53,15 @@
       <view class="close" hover-class="pressed" bindtap="closeDialog" aria-role="button" aria-label="关闭"/>
     </view>
     <block wx:if="{{dialog === 'address'}}">
-      <label class="field-label" for="server">微信已验证的 HTTPS 业务域名</label>
+      <label class="field-label" for="server">{{previewIp ? '服务器 IPv4 地址或业务域名' : '微信已验证的 HTTPS 业务域名'}}</label>
       <input id="server" class="address" type="text" value="{{server}}" maxlength="512"
-        placeholder="rc.example.com" placeholder-class="placeholder" confirm-type="done"
+        placeholder="{{previewIp ? '输入 IP、域名或 HTTPS 遥控链接' : 'rc.example.com'}}" placeholder-class="placeholder" confirm-type="done"
         bindinput="onServerInput" bindconfirm="saveAddress"/>
       <view wx:if="{{error}}" class="error">{{error}}</view>
+      <view wx:elif="{{ipInput}}" class="hint address-note">{{previewIp ? 'IP 仅供预览测试。若微信拦截，请复制链接到手机浏览器打开。' : '微信正式版需使用已验证的业务域名。只有 IP 时，可复制链接到手机浏览器打开。'}}</view>
       <button class="action secondary" bindtap="paste">粘贴服务器地址</button>
-      <button class="action" bindtap="saveAddress">保存并连接</button>
+      <button wx:if="{{ipInput}}" class="action {{previewIp ? 'secondary' : ''}}" bindtap="copyAddress">复制浏览器链接</button>
+      <button wx:if="{{!ipInput || previewIp}}" class="action" bindtap="saveAddress">保存并连接</button>
     </block>
     <block wx:else>
       <view wx:for="{{controls}}" wx:key="title" data-tilt="{{item.tilt}}" bindtap="selectControls"

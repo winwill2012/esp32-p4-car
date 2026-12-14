@@ -11,11 +11,13 @@ require('../src/pages/profile/profile');
 delete global.Page;
 const [drive, settings] = pages;
 
-function launch(page, saved) {
+function launch(page, saved, envVersion = 'release') {
   global.wx = {
     saved,
     tabs: [],
     getWindowInfo() { return { statusBarHeight: 31 }; },
+    getAccountInfoSync() { return { miniProgram: { envVersion } }; },
+    setClipboardData({ data, success }) { this.clipboard = data; success(); },
     getStorageSync(key) { assert.equal(key, PROFILE_KEY); return this.saved; },
     setStorageSync(key, profile) { assert.equal(key, PROFILE_KEY); this.saved = profile; },
     setKeepScreenOn({ keepScreenOn }) { this.awake = keepScreenOn; },
@@ -126,4 +128,83 @@ test('WebView load error shows a friendly message and supports retry', () => {
   page.retry();
   assert.equal(page.data.controlUrl, control);
   assert.equal(page.data.error, '');
+});
+
+const ip = '203.0.113.9';
+const origin = 'https://' + ip;
+const ipControl = origin + '/p4-intercom/rtc/#theme=light&mini=1';
+const ipBrowser = origin + '/p4-intercom/rtc/#theme=light';
+
+for (const env of ['develop', 'trial']) {
+  test(env + ' saves typed IPv4, loads it after relaunch, and accepts HTTPS control links', () => {
+    const page = launch(settings, { origin: base, tiltMode: true }, env);
+    assert.equal(page.data.previewIp, true);
+    page.openDialog({ currentTarget: { dataset: { dialog: 'address' } } });
+    page.onServerInput({ detail: { value: ' ' + ip + ' ' } });
+    assert.equal(page.data.ipInput, true);
+    page.saveAddress();
+    assert.equal(wx.saved.origin, origin);
+    assert.deepEqual(wx.tabs, ['/pages/drive/drive']);
+    const home = launch(drive, wx.saved, env);
+    assert.equal(home.data.controlUrl, ipControl + '&steering=tilt');
+    const edit = launch(settings, wx.saved, env);
+    edit.openDialog({ currentTarget: { dataset: { dialog: 'address' } } });
+    wx.getClipboardData = ({ success }) => success({ data: origin + ':443/p4-intercom/rtc/#record=1' });
+    edit.paste();
+    assert.equal(edit.data.server, ip);
+    edit.copyAddress();
+    assert.equal(wx.clipboard, ipBrowser + '&steering=tilt');
+    edit.saveAddress();
+    assert.equal(createControlUrl(loadProfile()), ipControl + '&steering=tilt');
+  });
+}
+
+test('WeChat IP denial offers an external URL and distinguishes certificate failures', () => {
+  const page = launch(drive, { origin, directOnly: true }, 'trial');
+  page.onWebError({ detail: { src: control, errMsg: 'stale' } });
+  assert.equal(page.data.controlUrl, ipControl + '&ice=direct');
+  page.onWebError({ detail: { src: ipControl, errMsg: 'not in domain list' } });
+  assert.match(page.data.error, /IP/);
+  assert.equal(page.data.controlUrl, '');
+  assert.equal(wx.awake, false);
+  page.copyAddress();
+  assert.equal(wx.clipboard, ipBrowser + '&ice=direct');
+  page.retry();
+  assert.equal(wx.awake, true);
+  page.onWebError({ detail: { errMsg: 'SSL certificate invalid' } });
+  assert.match(page.data.error, /证书/);
+});
+
+test('release provides a browser link and never replaces a saved domain with an IP', () => {
+  const page = launch(settings, { origin: base });
+  page.onServerInput({ detail: { value: ip } });
+  assert.equal(page.data.ipInput, true);
+  assert.equal(page.data.previewIp, false);
+  page.copyAddress();
+  page.saveAddress();
+  assert.equal(wx.clipboard, ipBrowser);
+  assert.equal(loadProfile().origin, base);
+  assert.deepEqual(wx.tabs, []);
+  const afterPreview = launch(drive, { origin });
+  assert.equal(afterPreview.data.browserOnly, true);
+  assert.equal(afterPreview.data.controlUrl, '');
+  afterPreview.copyAddress();
+  assert.equal(wx.clipboard, ipBrowser);
+  wx.saved = { origin: base };
+  afterPreview.onShow();
+  assert.equal(afterPreview.data.controlUrl, control);
+  assert.equal(afterPreview.data.browserOnly, false);
+  delete wx.getAccountInfoSync;
+  assert.equal(createControlUrl({ origin }), '');
+  assert.equal(createControlUrl({ origin: base }), control);
+});
+
+test('rejects ambiguous IP forms, non-HTTPS links, credentials and unrelated paths', () => {
+  launch(settings, {}, 'develop');
+  for (const bad of ['0.0.0.0', '127.0.0.1', '224.1.2.3', '169.254.1.1', '256.1.2.3',
+    '1.2.3', '1.2.3.04', '1.2.3.-1', '1.2.3.4.5', 'http://' + ip, ip + ':80',
+    ip + '@example.com', origin + '/other', origin + '?token=abc', null]) {
+    assert.ok(parseProfile(bad).error, String(bad));
+    assert.equal(createControlUrl({ origin: bad }), '');
+  }
 });

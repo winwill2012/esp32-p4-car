@@ -176,6 +176,7 @@
 }
 
 .placeholder { color: #52686d; }
+.address-note { margin-top: 8px; line-height: 1.55; }
 .error { color: #a83027; font-size: 13px; margin-top: 8px; }
 
 .choice {
