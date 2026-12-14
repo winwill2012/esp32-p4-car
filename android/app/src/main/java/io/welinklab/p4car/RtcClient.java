@@ -3,7 +3,9 @@ package io.welinklab.p4car;
 import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -31,8 +33,13 @@ import org.webrtc.RtpTransceiver;
 import org.webrtc.SdpObserver;
 import org.webrtc.SessionDescription;
 import org.webrtc.VideoTrack;
+import org.webrtc.audio.AudioProcessingComponentOptions;
+import org.webrtc.audio.AudioProcessingMode;
+import org.webrtc.audio.AudioProcessingOptions;
+import org.webrtc.audio.AudioProcessingOptionsResult;
 import org.webrtc.audio.JavaAudioDeviceModule;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -90,6 +97,7 @@ final class RtcClient {
     private final Runnable microphoneTimeout = () -> failMicrophone(true);
     private final AtomicInteger pendingCapture = new AtomicInteger();
     private final AtomicBoolean enablePhysicalCapture = new AtomicBoolean();
+    private final TalkbackEchoSuppressor talkback = new TalkbackEchoSuppressor();
     private ServerProfile profile;
     private WebSocket socket;
     private Call call;
@@ -122,14 +130,16 @@ final class RtcClient {
         egl = EglBase.create();
         video.init(egl.getEglBaseContext());
         audioDevice = JavaAudioDeviceModule.builder(app)
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioFormat(AudioFormat.ENCODING_PCM_16BIT)
+                .setUseStereoInput(false)
                 .setUseHardwareAcousticEchoCanceler(JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported())
                 .setUseHardwareNoiseSuppressor(JavaAudioDeviceModule.isBuiltInNoiseSuppressorSupported())
                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setPlaybackSamplesReadyCallback(samples -> RecordingAudio.onPlayout(
                         samples.getData(), samples.getSampleRate(), samples.getChannelCount()))
-                .setAudioBufferCallback((buffer, format, channels, sampleRate, bytes, timestamp) ->
-                        onAudioBuffer(bytes, buffer.capacity(), timestamp))
+                .setAudioBufferCallback(this::onAudioBuffer)
                 .setAudioRecordErrorCallback(new JavaAudioDeviceModule.AudioRecordErrorCallback() {
                     @Override public void onWebRtcAudioRecordInitError(String error) { reportMicError(error); }
                     @Override public void onWebRtcAudioRecordStartError(JavaAudioDeviceModule.AudioRecordStartErrorCode code,
@@ -698,6 +708,7 @@ final class RtcClient {
                 active.microphoneSource = factory.createAudioSource(new MediaConstraints());
                 active.microphoneTrack = factory.createAudioTrack("p4-phone-mic", active.microphoneSource);
                 active.microphoneTrack.setEnabled(false);
+                configureSpeech(active.microphoneTrack, false);
                 if (!active.microphoneSender.setTrack(active.microphoneTrack, false)) {
                     failMicrophone(true);
                     return;
@@ -725,15 +736,42 @@ final class RtcClient {
         if (call.microphoneTrack != null) call.microphoneTrack.setEnabled(false);
         call.peer.setAudioRecording(false);
         audioDevice.setAudioRecordEnabled(false);
+        talkback.reset();
     }
 
-    private long onAudioBuffer(int bytes, int capacity, long timestamp) {
+    private void configureSpeech(AudioTrack track, boolean recordingStarted) {
+        try {
+            AudioProcessingMode mode = AudioProcessingMode.AUTOMATIC;
+            if (recordingStarted) {
+                // Only a live recording session can tell us if Android actually
+                // started the requested effect. Do not stack two local AECs.
+                if (Boolean.TRUE.equals(audioDevice.getPlatformAudioProcessingState().echoCancellation.isActive)
+                        || factory.getAudioProcessingState().echoCancellation.isSoftwareActive) return;
+                mode = AudioProcessingMode.SOFTWARE;
+            }
+            // Disable auto gain so it cannot amplify residual feedback.
+            AudioProcessingOptionsResult result = track.setAudioProcessingOptions(new AudioProcessingOptions(
+                    new AudioProcessingComponentOptions(true, mode),
+                    new AudioProcessingComponentOptions(true),
+                    new AudioProcessingComponentOptions(false),
+                    new AudioProcessingComponentOptions(true)));
+            if (!result.isSuccess()) Log.w("P4Rtc", "Speech processing request: " + result.code);
+        } catch (RuntimeException unavailable) {
+            // A vendor audio effect failure must not disable talkback.
+            Log.w("P4Rtc", "Using default WebRTC speech processing", unavailable);
+        }
+    }
+
+    private long onAudioBuffer(ByteBuffer buffer, int format, int channels, int sampleRate, int bytes, long timestamp) {
         if (bytes == 0) {
             // Promote the already-running virtual input on its own capture thread.
             // This keeps the JNI buffer registered and avoids a second recorder owner.
             if (enablePhysicalCapture.getAndSet(false)) audioDevice.setAudioRecordEnabled(true);
             else LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
-        } else if (bytes == capacity) {
+        } else if (bytes == buffer.capacity()) {
+            if (format == AudioFormat.ENCODING_PCM_16BIT && channels == 1) {
+                talkback.process(buffer, sampleRate, bytes);
+            }
             confirmAudioCapture();
         }
         return timestamp;
@@ -745,6 +783,7 @@ final class RtcClient {
         main.post(() -> {
             if (generation != captureGeneration || microphone != Microphone.STARTING) return;
             main.removeCallbacks(microphoneTimeout);
+            configureSpeech(call.microphoneTrack, true);
             microphone = Microphone.ON;
             updateAudio();
         });
