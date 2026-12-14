@@ -121,7 +121,7 @@ public final class MainActivity extends Activity {
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         toolbar.setPadding(dp(17), 0, dp(17), 0);
         ImageView logo = new ImageView(this);
-        logo.setImageResource(R.mipmap.ic_launcher);
+        logo.setImageResource(R.drawable.wl_car);
         toolbar.addView(logo, new LinearLayout.LayoutParams(dp(31), dp(31)));
         title = label(getString(R.string.app_name), 20, INK, true);
         title.setMaxLines(1);
