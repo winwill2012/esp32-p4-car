@@ -1,6 +1,7 @@
 package io.welinklab.p4car;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
@@ -40,6 +41,7 @@ import org.webrtc.audio.AudioProcessingOptionsResult;
 import org.webrtc.audio.JavaAudioDeviceModule;
 
 import java.nio.ByteBuffer;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -83,10 +85,13 @@ final class RtcClient {
     private static final int RECOVERY_CHECK_MS = 4500;
     private static final int MIC_START_TIMEOUT = 3500;
     private static final int HELP_ACK_TIMEOUT = 4500;
+    private static final String REPLACED_MESSAGE = "本机已在新会话连接，点此重试";
     private static boolean webrtcInitialized;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final OkHttpClient http = new OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build();
+    private final OkHttpClient http = new OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS)
+            .followRedirects(false).followSslRedirects(false).build();
+    private final SharedPreferences resumeTokens;
     private final Listener listener;
     private final NativeVideoView video;
     private final EglBase egl;
@@ -99,6 +104,8 @@ final class RtcClient {
     private final AtomicBoolean enablePhysicalCapture = new AtomicBoolean();
     private final TalkbackEchoSuppressor talkback = new TalkbackEchoSuppressor();
     private ServerProfile profile;
+    private ServerProfile replaced;
+    private boolean retryOnResume;
     private WebSocket socket;
     private Call call;
     private Runnable sessionRetry;
@@ -117,10 +124,12 @@ final class RtcClient {
     RtcClient(Context context, NativeVideoView video, ServerProfile initial, Listener listener) {
         this.video = video;
         this.listener = listener;
+        Context app = context.getApplicationContext();
+        resumeTokens = app.getSharedPreferences("viewerResume", Context.MODE_PRIVATE);
         // Socket callbacks are queued on main, so TLS can run while we initialize WebRTC here.
         profile = initial;
+        foreground = true;
         openSocket();
-        Context app = context.getApplicationContext();
         audioManager = app.getSystemService(AudioManager.class);
         if (!webrtcInitialized) {
             PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(app)
@@ -163,10 +172,12 @@ final class RtcClient {
     }
 
     void retryFromPreview() {
+        if (!foreground || profile == null) return;
         // Repeated taps on the loading animation must not discard an in-flight handshake.
         long now = SystemClock.elapsedRealtime();
         if (sessionRetry != null || (call != null && now - call.startedAt < FIRST_ICE_CHECK_MS)) return;
         if (socket != null && !socketOpen && now - socketStartedAt < FIRST_ICE_CHECK_MS) return;
+        replaced = null;
         reconnect();
     }
 
@@ -179,15 +190,44 @@ final class RtcClient {
 
     void endCommunication() {
         speaker = false;
+        replaced = null;
         disconnect();
     }
 
+    void suspendCommunication() {
+        if (profile != null) disconnect();
+    }
+
+    private String resumeToken(String origin) {
+        // Independent per HTTPS server. Never put this value in a URL or a log.
+        String saved = resumeTokens.getString(origin, null);
+        if (saved != null && saved.matches("[0-9a-f]{64}")) return saved;
+        byte[] bytes = new byte[32];
+        new SecureRandom().nextBytes(bytes);
+        StringBuilder token = new StringBuilder(64);
+        for (byte b : bytes) {
+            token.append(Character.forDigit((b >>> 4) & 15, 16));
+            token.append(Character.forDigit(b & 15, 16));
+        }
+        String value = token.toString();
+        resumeTokens.edit().putString(origin, value).apply();
+        return value;
+    }
+
     private void openSocket() {
-        if (profile == null) return;
+        if (profile == null || socket != null) return;
+        if (replaced != null && replaced.ip.equals(profile.ip) && replaced.carId.equals(profile.carId)) {
+            listener.connection(REPLACED_MESSAGE, Connection.IDLE);
+            return;
+        }
+        replaced = null;
+        retryOnResume = !foreground;
+        if (retryOnResume) return;
         socketStartedAt = SystemClock.elapsedRealtime();
         relayOnlyRetry = false;
         listener.connection("正在连接服务器", Connection.CONNECTING);
         Request request = new Request.Builder().url(profile.signalUrl())
+                .header("X-P4-Resume", resumeToken(profile.origin()))
                 .header("Origin", profile.origin()).header("Sec-WebSocket-Protocol", "p4-v1").build();
         socket = http.newWebSocket(request, new WebSocketListener() {
             @Override public void onOpen(WebSocket ws, Response response) {
@@ -197,10 +237,19 @@ final class RtcClient {
                 main.post(() -> { if (socket == ws) receive(message); });
             }
             @Override public void onClosing(WebSocket ws, int code, String reason) {
+                main.post(() -> {
+                    if (socket != ws) return;
+                    if (code == 4002) {
+                        // A newer socket owns this session. Never enter a reconnect loop with it.
+                        replaced = profile;
+                        socketEnded(ws, REPLACED_MESSAGE, Connection.IDLE, 0);
+                    } else if (code == 4001) {
+                        socketEnded(ws, "已有操作者在线，稍后重试", Connection.IDLE, 3500);
+                    } else {
+                        socketEnded(ws, "连接已断开，正在重试", Connection.CONNECTING, 1500);
+                    }
+                });
                 ws.close(code, null);
-                boolean busy = code == 4001;
-                main.post(() -> socketEnded(ws, busy ? "已有操作者在线，稍后重试" : "连接已断开，正在重试",
-                        busy ? Connection.IDLE : Connection.CONNECTING, busy ? 3500 : 1500));
             }
             @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
                 boolean denied = response != null && response.code() == 403;
@@ -670,6 +719,7 @@ final class RtcClient {
 
     void setForeground(boolean visible) {
         foreground = visible;
+        if (visible && retryOnResume) openSocket();
         if (!visible) {
             if (call != null) neutral(call);
             stopMicrophone();
@@ -876,13 +926,18 @@ final class RtcClient {
 
     private void disconnect() {
         main.removeCallbacks(connectAgain);
+        retryOnResume = false;
         cancelSessionRetry();
-        closeCall();
         WebSocket previous = socket;
+        boolean wasOpen = socketOpen;
+        // OkHttp queues close() until upgrade completes. A late upgrade could
+        // reclaim the slot from a newer connection, so abort pending handshakes.
+        if (previous != null && !wasOpen) previous.cancel();
+        closeCall();
         profile = null;
         socket = null;
         socketOpen = false;
-        if (previous != null) previous.close(1000, null);
+        if (previous != null && wasOpen) previous.close(1000, null);
     }
 
     void release() {

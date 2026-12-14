@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.welinklab.p4car.sessionqa">
+    <application android:label="P4 session QA" android:allowBackup="false" />
+    <instrumentation android:name="io.welinklab.p4car.ViewerVerification"
+        android:targetPackage="io.welinklab.p4car" />
+</manifest>

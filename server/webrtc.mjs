@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -6,6 +6,8 @@ import { analyzeEnvironment } from './environment.mjs';
 
 const base = '/p4-intercom/rtc/';
 const helpRequestIntervalMs = 5000;
+const startTimeoutMs = 12000;
+const answerTimeoutMs = 35000;
 const { DEVICE_KEY, PUBLIC_ORIGIN, TURN_SECRET, TURN_HOST } = process.env;
 const keyPattern = /^[a-f0-9]{64}$/;
 const carIdPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -40,6 +42,7 @@ for (const entry of extraCars) {
   cars.set(id, { id, name: name.trim(), key });
   carKeys.add(key);
 }
+for (const car of cars.values()) car.waiting = new Set();
 
 const assetList = [
   ['', './web/rtc-index.html', 'text/html; charset=utf-8'],
@@ -105,14 +108,77 @@ function credentials(sessionId, who) {
   return { username, credential: createHmac('sha1', TURN_SECRET).update(username).digest('base64') };
 }
 
+// A fresh socket may resume only the same installation's connection to this car.
+// Legacy clients are still exclusive. Neither IP, User-Agent nor an empty key proves ownership.
+function identifyViewer(ws, request) {
+  const token = request.headers['x-p4-resume'];
+  if (typeof token === 'string' && keyPattern.test(token)) {
+    ws.resumeHash = createHash('sha256').update(token).digest();
+  }
+  const agent = request.headers['user-agent'] || '';
+  ws.clientKind = ws.resumeHash ? 'app' : /okhttp/i.test(agent) ? 'legacy-app'
+    : /MicroMessenger/i.test(agent) ? 'wechat' : /Mozilla/i.test(agent) ? 'web' : 'other';
+}
+
+function sameInstallation(previous, next) {
+  return previous?.resumeHash && next.resumeHash && timingSafeEqual(previous.resumeHash, next.resumeHash);
+}
+
+function clearSession(car, stopDevice) {
+  const old = car.session;
+  car.session = undefined;
+  clearTimeout(old?.timer);
+  if (stopDevice && old?.started) send(car.device, 'stop ' + old.id);
+}
+
+function watchHandshake(car, timeout) {
+  const { session, viewer } = car;
+  clearTimeout(session.timer);
+  session.timer = setTimeout(() => {
+    if (car.session !== session || car.viewer !== viewer) return;
+    // A socket answering transport pings alone must not hold the controls.
+    clearSession(car, true);
+    car.viewer = undefined;
+    console.info('viewer timeout', car.id, viewer.clientKind);
+    viewer.close(4003, 'handshake timeout');
+  }, timeout);
+  session.timer.unref();
+}
+
+function admitViewer(car, ws) {
+  if (!car.device) {
+    for (const prior of car.waiting) {
+      if (!sameInstallation(prior, ws)) continue;
+      car.waiting.delete(prior);
+      prior.close(4002, 'resumed');
+    }
+    car.waiting.add(ws);
+    send(ws, JSON.stringify({ type: 'offline' }));
+    return;
+  }
+  const previous = car.viewer;
+  if (previous?.readyState === WebSocket.OPEN && !sameInstallation(previous, ws)) {
+    if (!previous.reportedBusy) {
+      previous.reportedBusy = true;
+      console.info('viewer busy', car.id, previous.clientKind, 'waiting', ws.clientKind);
+    }
+    ws.close(4001, 'busy');
+    return;
+  }
+  // Detach first: stale controls and delayed close callbacks cannot affect the new owner.
+  car.viewer = ws;
+  clearSession(car, true);
+  if (previous?.readyState === WebSocket.OPEN) previous.close(4002, 'resumed');
+  console.info(previous ? 'viewer resumed' : 'viewer joined', car.id, ws.clientKind);
+  reportAvailability(car);
+}
+
 function reportAvailability(car) {
   const { device, viewer, session } = car;
-  if (!device) {
-    car.session = undefined;
-    send(viewer, JSON.stringify({ type: 'offline' }));
-  } else if (viewer?.readyState === WebSocket.OPEN && !session) {
+  if (device && viewer?.readyState === WebSocket.OPEN && !session) {
     const id = randomUUID();
     car.session = { id, started: false };
+    watchHandshake(car, startTimeoutMs);
     send(viewer, JSON.stringify({
       type: 'ready', id,
       stunServers: [{ urls: 'stun:' + TURN_HOST + ':3478' }],
@@ -132,6 +198,7 @@ function fromViewer(car, ws, raw) {
   if (message?.id !== session.id) return;
   if (message.type === 'start' && !session.started) {
     session.started = true;
+    watchHandshake(car, answerTimeoutMs);
     session.direct = message.mode === 'direct';
     const quality = message.quality === 'sd' ? 'sd' : 'hd';
     if (session.direct) {
@@ -143,6 +210,7 @@ function fromViewer(car, ws, raw) {
     }
   } else if (message.type === 'answer' && session.started && typeof message.sdp === 'string' &&
              message.sdp.startsWith('v=0') && message.sdp.length <= 13500) {
+    clearTimeout(session.timer);
     send(device, `answer ${session.id}\n${message.sdp}`);
   } else if ((message.type === 'steer' && session.steering) ||
              (message.type === 'drive' && session.motor) ||
@@ -165,8 +233,7 @@ function fromViewer(car, ws, raw) {
     session.lastHelpAt = now;
     session.awaitingHelpAck = true;
   } else if (message.type === 'restart') {
-    send(device, `stop ${session.id}`);
-    car.session = undefined;
+    clearSession(car, true);
     reportAvailability(car);
   }
 }
@@ -229,34 +296,38 @@ server.on('upgrade', (request, socket, head) => {
     ws.alive = true;
     ws.on('error', () => ws.terminate());
     ws.on('pong', () => { ws.alive = true; });
-    if (isDevice) {
-      const old = car.device;
-      car.device = ws;
-      car.session = undefined;
-      old?.close(1008);
-    } else {
-      if (car.viewer?.readyState === WebSocket.OPEN) return ws.close(4001, 'busy');
-      if (car.session) {
-        send(car.device, `stop ${car.session.id}`);
-        car.session = undefined;
-      }
-      car.viewer = ws;
-    }
     ws.on('message', (data, binary) => {
       if (binary) return ws.close(1008);
       if (isDevice) fromDevice(car, ws, data.toString());
       else fromViewer(car, ws, data.toString());
     });
     ws.on('close', () => {
+      car.waiting.delete(ws);
       if (isDevice && car.device === ws) {
         car.device = undefined;
-        reportAvailability(car);
+        clearSession(car, false);
+        const viewer = car.viewer;
+        car.viewer = undefined;
+        if (viewer?.readyState === WebSocket.OPEN) admitViewer(car, viewer);
       } else if (!isDevice && car.viewer === ws) {
         car.viewer = undefined;
-        if (car.session) send(car.device, `stop ${car.session.id}`);
-        car.session = undefined;
+        clearSession(car, true);
+        console.info('viewer left', car.id, ws.clientKind);
       }
     });
+    if (!isDevice) {
+      identifyViewer(ws, request);
+      return admitViewer(car, ws);
+    }
+    const old = car.device;
+    car.device = ws;
+    clearSession(car, false);
+    old?.close(1008);
+    // While powered off all callers see offline. On power-up only one may start.
+    for (const pending of car.waiting) {
+      if (pending.readyState === WebSocket.OPEN) admitViewer(car, pending);
+    }
+    car.waiting.clear();
     reportAvailability(car);
   });
 });

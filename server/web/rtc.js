@@ -48,13 +48,15 @@ const DIRECT_OFFER_TIMEOUT_MS = 6500;
 const DIRECT_ICE_TIMEOUT_MS = 5500;
 const DIRECT_HANDSHAKE_TIMEOUT_MS = 9500;
 
-let signal, call, micStream, retry, stopped = false;
+let signal, call, micStream, retry, handshake, stopped = false;
 let wantsAudio = false;
 let hostVisible = true;
+let pageShown = true;
 let gatherAllOnRetry = false;
 let recordingMicBusy = false, micOpening, echoFilter, noticeTimeout;
 let blurred = false;
-const pageActive = () => !document.hidden && hostVisible;
+const pageActive = () => !document.hidden && hostVisible && pageShown;
+let visible = pageActive();
 const modalOpen = () => qualityMenu.open || Boolean(document.querySelector('dialog[open]'));
 const canDrive = () => pageActive() && !blurred && !modalOpen() && call?.connected &&
   call.fresh && performance.now() - call.lastFrame < 1300 && signal?.readyState === WebSocket.OPEN;
@@ -301,16 +303,16 @@ addEventListener('blur', () => { blurred = true; renderControls(); });
 addEventListener('focus', () => { blurred = false; renderControls(); });
 function updatePageVisibility() {
   const active = pageActive();
+  if (visible === active) return;
+  visible = active;
+  // Hidden WebViews can keep answering pings indefinitely. Relinquish the
+  // viewer slot even when the car is offline, without changing user intent.
   if (!active) {
-    features.cancel();
-    stopMic();
     qualityMenu.open = false;
-    if (call) call.fresh = false;
-  } else if (call) call.waitSince = performance.now();
-  renderControls();
+    releaseSession();
+  } else connect();
   recording.setVisible(active);
   speaker.muted = !active || !wantsAudio;
-  if (active) resumePlayback();
 }
 
 document.addEventListener('visibilitychange', updatePageVisibility);
@@ -318,11 +320,6 @@ addEventListener('p4-app-visibility', ({ detail }) => {
   hostVisible = detail === true;
   updatePageVisibility();
 });
-
-function resumePlayback() {
-  if (video.srcObject && video.paused) video.play().catch(() => {});
-  if (wantsAudio && speaker.srcObject && speaker.paused) speaker.play().catch(() => {});
-}
 
 function updateFullscreenLayout() {
   const rotated = driveView.hasAttribute('data-expanded') && portrait.matches;
@@ -627,14 +624,15 @@ async function answer(active, sdp) {
 }
 
 function connect() {
-  if (stopped) return;
+  if (stopped || !pageActive() || signal) return;
   if (!window.RTCPeerConnection) return screen('浏览器不支持', '请使用支持 WebRTC 的微信版本或 Android 版。');
+  screen('正在连接', '正在连接小车…');
   const url = new URL('./browser', location.href);
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('car', features.carId());
   const socket = new WebSocket(url.href, 'p4-v1');
   signal = socket;
-  const handshake = setTimeout(() => { if (signal === socket) socket.close(); }, 12000);
+  handshake = setTimeout(() => { if (signal === socket) socket.close(); }, 12000);
   socket.onmessage = async ({ data }) => {
     if (signal !== socket) return;
     clearTimeout(handshake);
@@ -687,10 +685,12 @@ function connect() {
     }
   };
   socket.onclose = ({ code }) => {
+    if (signal !== socket) return;
+    signal = undefined;
     clearTimeout(handshake);
-    if (signal !== socket || stopped) return;
     closeCall();
     clearTimeout(retry);
+    if (stopped || !pageActive()) return;
     screen('等待连接', code === 4001 ? '小车正在被使用，稍后重试。' : '正在重新连接…');
     retry = setTimeout(connect, code === 4001 ? 3500 : 1800);
   };
@@ -782,13 +782,21 @@ micButton.onclick = async () => {
   }
 };
 
+function releaseSession() {
+  clearTimeout(retry);
+  clearTimeout(handshake);
+  features.cancel();
+  // Send neutral commands while the socket is still writable. Ignore late
+  // messages and close callbacks from this socket after a quick resume.
+  closeCall();
+  const previous = signal;
+  signal = undefined;
+  previous?.close();
+}
+
 function disconnect() {
   stopped = true;
-  clearTimeout(retry);
-  features.cancel();
-  closeCall();
-  signal?.close();
-  signal = undefined;
+  releaseSession();
   recording.stop();
   wantsAudio = false;
   speaker.muted = true;
@@ -801,24 +809,22 @@ function reconnect() {
   disconnect();
   stopped = false;
   toggle(communication, false, '重新连接', '结束通讯');
-  screen('正在连接', '正在连接小车…');
   connect();
 }
 
 communication.onclick = () => stopped ? reconnect() : disconnect();
 placeholder.onclick = reconnect;
 addEventListener('pagehide', ({ persisted }) => {
-  hostVisible = false;
+  pageShown = false;
   updatePageVisibility();
   if (persisted) return;
-  disconnect();
+  stopped = true;
   recording.dispose();
 });
 addEventListener('pageshow', ({ persisted }) => {
   if (!persisted) return;
-  hostVisible = true;
+  pageShown = true;
   updatePageVisibility();
-  if (!stopped && signal?.readyState !== WebSocket.OPEN) reconnect();
 });
 
 renderControls();

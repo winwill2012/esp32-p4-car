@@ -65,6 +65,8 @@ public final class MainActivity extends Activity {
     private static final int MATCH = -1;
     private static final int WRAP = -2;
     private static final int MIC_PERMISSION = 10;
+    private static final String STATE_ENDED = "communicationEnded";
+    private static final String STATE_SETTINGS = "settingsVisible";
 
     private FrameLayout outer;
     private LinearLayout shell;
@@ -105,8 +107,15 @@ public final class MainActivity extends Activity {
         profile = loadProfile();
         buildScreen();
         applySystemBars();
-        if (profile == null) showSettings();
+        communicationEnded = state != null && state.getBoolean(STATE_ENDED);
+        if (profile == null || (state != null && state.getBoolean(STATE_SETTINGS))) showSettings();
         else showDrive();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean(STATE_ENDED, communicationEnded);
+        state.putBoolean(STATE_SETTINGS, settingsVisible);
     }
 
     private void buildScreen() {
@@ -305,6 +314,7 @@ public final class MainActivity extends Activity {
         settingsVisible = true;
         cancelCarDirectory();
         updateForeground();
+        if (rtc != null) rtc.suspendCommunication();
         drive.setVisibility(View.INVISIBLE);
         settings.setVisibility(View.VISIBLE);
         title.setText("设置");
@@ -327,10 +337,10 @@ public final class MainActivity extends Activity {
         carSwitch.setContentDescription(profile.carName.isEmpty() ? "切换小车" : "切换小车，当前为" + profile.carName);
         updateTabs();
         drive.setCommunicationEnded(communicationEnded);
-        if (communicationEnded) {
-            updateForeground();
-            return;
-        }
+        updateForeground();
+    }
+
+    private void connectDrive() {
         if (rtc == null) {
             rtc = new RtcClient(this, drive.video(), profile, new RtcClient.Listener() {
                 @Override public void connection(String message, RtcClient.Connection state) { drive.connection(message, state); }
@@ -355,7 +365,6 @@ public final class MainActivity extends Activity {
         } else {
             rtc.connect(profile);
         }
-        updateForeground();
     }
 
     private record Car(String id, String name, boolean online) {}
@@ -572,7 +581,7 @@ public final class MainActivity extends Activity {
         boolean speakerEnabled = rtc.isSpeakerEnabled();
         rtc.release();
         rtc = null;
-        if (!settingsVisible && profile != null) {
+        if (foreground && !communicationEnded && !settingsVisible && profile != null) {
             showDrive();
             if (speakerEnabled) rtc.toggleSpeaker();
         }
@@ -682,10 +691,19 @@ public final class MainActivity extends Activity {
         super.onPause();
     }
 
+    @Override protected void onStop() {
+        // Permission dialogs can pause a visible activity. Give up the slot when hidden.
+        cancelCarDirectory();
+        if (rtc != null) rtc.suspendCommunication();
+        super.onStop();
+    }
+
     private void updateForeground() {
         recording.updatePage(!settingsVisible, foreground);
-        boolean active = foreground && !settingsVisible && !communicationEnded;
-        if (!active) {
+        boolean active = foreground && !settingsVisible && !communicationEnded && profile != null;
+        if (active) {
+            connectDrive();
+        } else {
             drive.releaseControls();
             cancelEnvironmentProbe();
         }
