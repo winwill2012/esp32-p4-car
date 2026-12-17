@@ -64,6 +64,7 @@ extern const uint8_t server_start[] asm("_binary_voice_server_up_pcm_start"), se
 extern const uint8_t lost_start[] asm("_binary_voice_disconnected_pcm_start"), lost_end[] asm("_binary_voice_disconnected_pcm_end");
 extern const uint8_t help_start[] asm("_binary_voice_help_pcm_start"), help_end[] asm("_binary_voice_help_pcm_end");
 extern const uint8_t usb_missing_start[] asm("_binary_voice_usb_missing_pcm_start"), usb_missing_end[] asm("_binary_voice_usb_missing_pcm_end");
+extern const uint8_t sim_pin_start[] asm("_binary_voice_sim_pin_pcm_start"), sim_pin_end[] asm("_binary_voice_sim_pin_pcm_end");
 typedef struct {
     const uint8_t *next;
     const uint8_t *end;
@@ -75,6 +76,7 @@ static const prompt_clip_t clips[] = {
     [AUDIO_PROMPT_DISCONNECTED] = {lost_start, lost_end},
     [AUDIO_PROMPT_HELP] = {help_start, help_end},
     [AUDIO_PROMPT_USB_MISSING] = {usb_missing_start, usb_missing_end},
+    [AUDIO_PROMPT_SIM_PIN] = {sim_pin_start, sim_pin_end},
 };
 _Static_assert(SAMPLE_RATE == 16000, "Connection prompts are recorded at 16 kHz");
 
@@ -349,6 +351,7 @@ static void playback_task(void *arg)
                                      xQueueReceive(prompts, &prompt, 0) == pdPASS)) {
             // The user may have reinserted the modem while another clip was playing.
             if (prompt == AUDIO_PROMPT_USB_MISSING && p4_modem_usb_connected()) continue;
+            if (prompt == AUDIO_PROMPT_SIM_PIN && !p4_modem_sim_pin_required()) continue;
             clip = clips[prompt];
             ESP_LOGI(TAG, "Playing connection prompt %d", (int)prompt);
         }

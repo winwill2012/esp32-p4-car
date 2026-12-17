@@ -5,6 +5,9 @@
 // A supported USB modem port is open, even before SIM registration or PPP.
 bool p4_modem_usb_connected(void);
 
+// True only for a confirmed SIM PIN prompt on the attached modem.
+bool p4_modem_sim_pin_required(void);
+
 // Called when the current PPP session obtains an IP address.
 void p4_modem_note_ppp_up(void);
 

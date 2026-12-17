@@ -24,7 +24,13 @@ void connection_voice_check_usb(void)
 {
     static int64_t missing_since = -1;
     static bool announced;
+    static bool pin_announced;
     if (!lock) return;
+    if (!p4_modem_sim_pin_required()) {
+        pin_announced = false;
+    } else if (!pin_announced) {
+        pin_announced = audio_prompt_play(AUDIO_PROMPT_SIM_PIN);
+    }
     if (p4_modem_usb_connected()) {
         missing_since = -1;
         announced = false;

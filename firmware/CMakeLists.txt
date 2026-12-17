@@ -91,6 +91,8 @@ if(p4_idf61)
     p4_patch_component(espressif__esp_codec_dev p4_codec esp_codec_dev-1.5.0-idf61.patch platform/audio_codec_ctrl_spi.c)
 endif()
 
+# SIM identity is used only in RAM. Do not dump replies, even on late USB completions.
+p4_patch_component(espressif__modem_at p4_at modem_at-0.1.0-privacy.patch src/modem_at_parser.c)
 p4_patch_component(espressif__iot_usbh_modem p4_modem iot_usbh_modem-2.2.0.patch
     private_include/esp_modem_dte.h src/usbh_modem.c src/esp_modem_dte.c)
 idf_component_get_property(modem_target espressif__iot_usbh_modem COMPONENT_LIB)

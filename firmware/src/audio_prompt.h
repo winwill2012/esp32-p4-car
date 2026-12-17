@@ -9,6 +9,7 @@ typedef enum {
     AUDIO_PROMPT_DISCONNECTED,
     AUDIO_PROMPT_HELP,
     AUDIO_PROMPT_USB_MISSING,
+    AUDIO_PROMPT_SIM_PIN,
 } audio_prompt_t;
 
 // Queues a local announcement for the speaker without waiting for playback.

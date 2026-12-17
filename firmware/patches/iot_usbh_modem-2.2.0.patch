@@ -1,5 +1,14 @@
 --- a/esp_modem_dte.h
 +++ b/esp_modem_dte.h
+@@ -82,7 +82,7 @@
+  *  - ESP_ERR_INVALID_STATE: DTE not ready or wrong port mode
+  *  - ESP_FAIL: Dial-up failed
+  */
+-esp_err_t esp_modem_dte_dial_up(iot_eth_driver_t *dte_drv);
++esp_err_t esp_modem_dte_dial_up(iot_eth_driver_t *dte_drv, unsigned cid);
+
+ /**
+  * @brief Hang up PPP connection
 @@ -166,6 +166,7 @@
   * @return true if device is connected, false otherwise
   */
@@ -18,7 +27,15 @@
  #include <inttypes.h>
  #include <sys/param.h>
  #include "freertos/FreeRTOS.h"
-@@ -36,14 +37,14 @@
+@@ -16,6 +17,7 @@
+ #include "esp_modem_dte.h"
+ #include "dte_helper.h"
+ #include "at_3gpp_ts_27_007.h"
++#include "p4_dial.h"
+
+ static const char *TAG = "esp-modem-dte";
+
+@@ -36,14 +38,14 @@
      iot_eth_driver_t eth_driver;
      iot_eth_mediator_t *mediator;
      esp_modem_dte_config_t config;
@@ -36,7 +53,7 @@
      usbh_cdc_port_handle_t cdc_port[USB_MODEM_CDC_INTF_MAX_NUM];   /*!< USB CDC handle */
  } esp_modem_dte_t;
  
-@@ -143,6 +144,7 @@
+@@ -143,6 +145,7 @@
      case CDC_HOST_DEVICE_EVENT_CONNECTED: {
          esp_modem_dte_t *dte = (esp_modem_dte_t *)user_ctx;
  
@@ -44,7 +61,7 @@
          const usb_config_desc_t *config_desc = event_data->new_dev.active_config_desc;
          const usb_device_desc_t *device_desc = event_data->new_dev.device_desc;
  
-@@ -179,11 +181,14 @@
+@@ -179,11 +182,14 @@
                      .user_data = dte,
                  }
              };
@@ -61,7 +78,7 @@
          if (dte->config.cbs.connect) {
              dte->config.cbs.connect(&(dte->eth_driver), dte->config.cbs.user_data);
          }
-@@ -191,7 +196,11 @@
+@@ -191,7 +197,11 @@
  
      case CDC_HOST_DEVICE_EVENT_DISCONNECTED: {
          esp_modem_dte_t *dte = (esp_modem_dte_t *)user_ctx;
@@ -73,7 +90,7 @@
          dte->ppp_connected = false;
          dte->port_mode = ESP_MODEM_UNKOWN_MODE;
          if (dte->config.cbs.disconnect) {
-@@ -235,11 +244,12 @@
+@@ -235,11 +245,12 @@
      ESP_LOG_BUFFER_HEXDUMP("esp-modem-dte: ppp_output", buffer, buflen, ESP_LOG_VERBOSE);
  
      usbh_cdc_port_handle_t modem_port = dte->cdc_port[USB_MODEM_CDC_INTF_MODEM];
@@ -91,7 +108,7 @@
      ESP_RETURN_ON_ERROR(ret, TAG, "Failed to transmit packet: %s", esp_err_to_name(ret));
      return ret;
  }
-@@ -297,22 +307,33 @@
+@@ -297,33 +308,47 @@
      return ret;
  }
  
@@ -132,19 +149,23 @@
      dte->port_mode = ESP_MODEM_COMMAND_MODE;
      return ESP_OK;
  }
-@@ -322,8 +343,11 @@
+
+-esp_err_t esp_modem_dte_dial_up(iot_eth_driver_t *dte_drv)
++esp_err_t esp_modem_dte_dial_up(iot_eth_driver_t *dte_drv, unsigned cid)
+ {
      ESP_RETURN_ON_FALSE(dte_drv != NULL, ESP_ERR_INVALID_ARG, TAG, "Invalid dte handle");
      esp_modem_dte_t *dte = __containerof(dte_drv, esp_modem_dte_t, eth_driver);
      ESP_RETURN_ON_FALSE(dte->ppp_connected == false, ESP_ERR_INVALID_STATE, TAG, "Already in PPP mode, can't dial up");
 +    uint8_t address = dte->connect_status;
      vTaskDelay(pdMS_TO_TICKS(500)); // wait for modem to be ready
+-    ESP_RETURN_ON_ERROR(at_cmd_make_call(dte->at_handle), TAG, "dial up failed");
 +    if (!address || address != dte->connect_status) return ESP_ERR_INVALID_STATE;
-     ESP_RETURN_ON_ERROR(at_cmd_make_call(dte->at_handle), TAG, "dial up failed");
++    ESP_RETURN_ON_ERROR(p4_dial(dte->at_handle, cid), TAG, "dial up failed");
 +    if (address != dte->connect_status) return ESP_ERR_INVALID_STATE;
      dte->ppp_connected = true;
      dte->port_mode = ESP_MODEM_DATA_MODE; // mark as data mode
      vTaskDelay(pdMS_TO_TICKS(100)); // wait for modem to be ready
-@@ -398,6 +422,12 @@
+@@ -398,6 +423,12 @@
      return dte->at_handle;
  }
  
@@ -172,7 +193,7 @@
  #include "iot_eth.h"
  #include "iot_eth_types.h"
  #include "iot_eth_interface.h"
-@@ -21,6 +23,13 @@
+@@ -21,6 +23,14 @@
  #include "esp_modem_dte.h"
  #include "dte_helper.h"
  #include "iot_usbh_modem.h"
@@ -183,10 +204,11 @@
 +#include "p4_radio_diag.h"
 +#include "p4_packet_reg.h"
 +#include "p4_ppp_protocols.h"
++#include "p4_apn.h"
  #include "at_3gpp_ts_27_007.h"
  
  static const char *TAG = "modem_board";
-@@ -29,6 +38,11 @@
+@@ -29,6 +39,12 @@
  static const int MODEM_DESTROY_DONE_BIT  = BIT1;
  static const int MODEM_NEW_STAGE_BIT     = BIT2;
  static const int MODEM_IDLE_BIT          = BIT4;
@@ -195,10 +217,11 @@
 +static const int MODEM_REDIAL_BIT        = BIT7;
 +static const int MODEM_PPP_CLOSED_BIT    = BIT8;
 +static const int MODEM_HAD_IP_BIT        = BIT9;
++static const int MODEM_PIN_REQUIRED_BIT  = BIT10;
  
  typedef enum {
      STAGE_DTE_LOSS,    /* dte loss, restoring to command state */
-@@ -64,6 +78,9 @@
+@@ -64,6 +80,9 @@
  
      modem_stage_t modem_stage;  /*!< Modem stage */
      bool auto_connect;
@@ -208,7 +231,7 @@
      EventGroupHandle_t evt_hdl;
      iot_eth_netif_glue_handle_t glue;
      usbh_modem_pdp_config_t pdp;
-@@ -125,12 +142,13 @@
+@@ -125,12 +144,13 @@
      return ESP_OK;
  }
  
@@ -223,7 +246,7 @@
      ESP_RETURN_ON_ERROR(ret, TAG, "Failed to change to command mode");
  
      ret = at_cmd_set_echo(atparser, true);
-@@ -141,8 +159,12 @@
+@@ -141,8 +161,12 @@
      at_cmd_get_manufacturer_id(atparser, str, sizeof(str));
      ESP_LOGI(TAG, "Modem manufacturer ID: %s", str);
      str[0] = '\0'; // clear the string buffer
@@ -237,7 +260,7 @@
      str[0] = '\0'; // clear the string buffer
      at_cmd_get_revision_id(atparser, str, sizeof(str));
      ESP_LOGI(TAG, "Modem revision ID: %s", str);
-@@ -152,21 +174,100 @@
+@@ -152,21 +176,139 @@
  static void _usb_dte_conn_callback(iot_eth_driver_t *dte_drv, void *arg)
  {
      ESP_LOGI(TAG, "DTE connected");
@@ -281,12 +304,50 @@
 +    }
 +}
 +
-+static bool registered_on_network(at_handle_t parser)
++static bool cmee_reply(at_handle_t parser, const char *reply)
 +{
++    if (strstr(reply, "ERROR")) return true;
++    if (!strstr(reply, "\r\nOK\r\n")) return false;
++    const char *value = strstr(reply, "+CMEE:");
++    if (value) {
++        value += 6;
++        value += strspn(value, " \t");
++        *(bool *)modem_at_get_handle_line_ctx(parser) = strncmp(value, "0\r\n", 3) == 0;
++    }
++    return true;
++}
++
++static p4_sim_state_t read_sim(at_handle_t parser)
++{
++    p4_sim_state_t state = p4_sim_probe(parser);
++    // Some modules only report ERROR by default. Request a numeric reason
++    // for this one query, without changing the saved error reporting mode.
++    if (state == P4_SIM_ERROR && !usb_changed()) {
++        bool disabled = false;
++        if (modem_at_send_command(parser, "AT+CMEE?", 1500, cmee_reply, &disabled) == ESP_OK &&
++            disabled && !usb_changed() && at_send_command_response_ok(parser, "AT+CMEE=1") == ESP_OK) {
++            if (!usb_changed()) state = p4_sim_probe(parser);
++            if (!usb_changed()) at_send_command_response_ok(parser, "AT+CMEE=0");
++        }
++    }
++    ESP_LOGI(TAG, "SIM status: %s", p4_sim_state_name(state));
++    if (state == P4_SIM_PIN && !usb_changed()) {
++        xEventGroupSetBits(g_modem_board->evt_hdl, MODEM_PIN_REQUIRED_BIT);
++    } else if (state != P4_SIM_UNKNOWN && state != P4_SIM_ERROR && state != P4_SIM_TIMEOUT &&
++               state != P4_SIM_BUSY) {
++        xEventGroupClearBits(g_modem_board->evt_hdl, MODEM_PIN_REQUIRED_BIT);
++    }
++    return state;
++}
++
++static bool registered_on_network(at_handle_t parser, bool *home)
++{
++    *home = false;
 +    esp_modem_at_cereg_t status = {0};
 +    esp_err_t err = at_cmd_get_network_reg_status(parser, &status);
 +    if (err == ESP_OK) {
 +        ESP_LOGI(TAG, "Network registration CEREG=%d,%d", status.n, status.stat);
++        *home = status.stat == 1;
 +        if (status.stat == 1 || status.stat == 5) return true;
      } else {
 -        g_modem_board->modem_stage = STAGE_DTE_LOSS;
@@ -299,6 +360,7 @@
 +    if (!g_modem_board->is_ec20 || usb_changed()) return false;
 +    int packet_status = p4_gprs_registration(parser);
 +    ESP_LOGI(TAG, "Packet registration CGREG stat=%d", packet_status);
++    *home = packet_status == 1;
 +    return packet_status == 1 || packet_status == 5;
 +}
 +
@@ -346,7 +408,7 @@
  }
  
  static void _modem_daemon_task(void *param)
-@@ -174,17 +275,54 @@
+@@ -174,17 +316,60 @@
      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
      esp_err_t ret = ESP_OK;
  
@@ -356,6 +418,7 @@
 +    const TickType_t cycle_interval = pdMS_TO_TICKS(300000);
 +    TickType_t last_cycle = xTaskGetTickCount() - cycle_interval;
 +    bool recover_air780e = false;
++    p4_apn_session_t apn = {0};
 +    const EventBits_t changes = MODEM_ATTACHED_BIT | MODEM_DETACHED_BIT;
 +    const EventBits_t events = changes | MODEM_REDIAL_BIT | MODEM_NEW_STAGE_BIT | MODEM_DESTROY_BIT;
 +    unsigned ipv4_timeout_s = 60;
@@ -381,13 +444,18 @@
 +                // An IP or hotplug notification may have won the race with the timer.
 +                if (xEventGroupGetBits(g_modem_board->evt_hdl) & (events | MODEM_HAD_IP_BIT)) continue;
 +                ESP_LOGW(TAG, "PPP IPv4 timeout after %u seconds; requesting redial", ipv4_timeout_s);
++                p4_dial_failed(&apn);
 +                if (ipv4_timeout_s < 240) ipv4_timeout_s *= 2;
 +            } else {
 +                xEventGroupClearBits(g_modem_board->evt_hdl, MODEM_HAD_IP_BIT);
 +                ipv4_timeout_s = 60;
 +            }
 +            recover_air780e = redial && !(bits & changes) && g_modem_board->is_air780e;
-+            if (bits & changes) g_modem_board->is_air780e = false;
++            if (bits & changes) {
++                g_modem_board->is_air780e = false;
++                apn = (p4_apn_session_t){0};
++                xEventGroupClearBits(g_modem_board->evt_hdl, MODEM_PIN_REQUIRED_BIT);
++            }
 +            // Hotplug is consumed here so an in-flight AT operation cannot overwrite a new attachment.
 +            if (g_modem_board->modem_stage == STAGE_RUNNING || g_modem_board->modem_stage == STAGE_STOP_PPP) {
 +                g_modem_board->modem_stage = STAGE_STOP_PPP;
@@ -403,7 +471,7 @@
  
          if (g_modem_board->modem_stage == STAGE_IDLE) {
              xEventGroupSetBits(g_modem_board->evt_hdl, MODEM_IDLE_BIT); // set idle bit
-@@ -195,13 +333,20 @@
+@@ -195,13 +380,20 @@
          switch (g_modem_board->modem_stage) {
          case STAGE_DTE_LOSS:
              ESP_LOGI(TAG, "Modem DTE loss, ...");
@@ -427,7 +495,7 @@
              ESP_GOTO_ON_ERROR(ret, _ppp_abort, TAG, "Modem sync failed!");
              if (g_modem_board->auto_connect) {
                  ESP_LOGI(TAG, "Modem auto connect enabled, starting PPP...");
-@@ -211,9 +356,9 @@
+@@ -211,9 +403,9 @@
              }
              goto _stage_succeed;
              break;
@@ -439,16 +507,22 @@
              /**
               * When the ppp netif is stopped, the 4G module may take some time to process the termination of the PPP connection.
               * Some modules may return to command mode automatically, while others may require an explicit AT command to exit PPP mode.
-@@ -239,38 +384,47 @@
+@@ -239,38 +431,60 @@
          case STAGE_START_PPP: {
              at_handle_t at_parser = esp_modem_dte_get_atparser(g_modem_board->dte_drv);
              ESP_LOGI(TAG, "Check SIM card state...");
 -            esp_modem_pin_state_t pin_state;
 -            DTE_RETRY_OPERATION(at_cmd_read_pin(at_parser, &pin_state) == ESP_OK && pin_state == PIN_READY, !esp_modem_dte_is_connected(dte_drv));
 -            ESP_GOTO_ON_FALSE(pin_state == PIN_READY, 0, _ppp_abort, TAG, "SIM card not ready!");
-+            esp_modem_pin_state_t pin_state = PIN_UNKNOWN;
-+            bool ready = DTE_RETRY_OPERATION(at_cmd_read_pin(at_parser, &pin_state) == ESP_OK && pin_state == PIN_READY, usb_changed());
-+            ESP_GOTO_ON_FALSE(ready, ESP_FAIL, _ppp_abort, TAG, "SIM card not ready!");
++            p4_sim_state_t sim = P4_SIM_UNKNOWN;
++            // Query only. Never supply a PIN, consume a PIN retry, or disable a SIM lock.
++            bool ready = DTE_RETRY_OPERATION((sim = read_sim(at_parser)) == P4_SIM_READY,
++                                             usb_changed() || sim == P4_SIM_PIN || sim == P4_SIM_PUK);
++            if (!ready) apn = (p4_apn_session_t){0};
++            ESP_GOTO_ON_FALSE(ready && !usb_changed(), ESP_FAIL, _ppp_abort, TAG, "SIM card not ready!");
++            p4_carrier_t carrier = p4_sim_carrier(at_parser);
++            if (usb_changed()) goto _ppp_abort;
++            ESP_LOGI(TAG, "SIM carrier: %s", p4_carrier_name(carrier));
  
              ESP_LOGI(TAG, "Check signal quality...");
 -            esp_modem_at_csq_t result;
@@ -456,29 +530,37 @@
 -                                !esp_modem_dte_is_connected(dte_drv));
 -            ESP_GOTO_ON_FALSE(result.rssi > CONFIG_MODEM_RSSI_THRESHOLD && result.rssi < 99 && result.ber <= 99,
 -                              0, _ppp_abort, TAG, "Modem signal quality not ready! rssi=%d, ber=%d", result.rssi, result.ber);
+-
+-            char str[128] = {0};
+-            at_cmd_get_pdp_context(at_parser, str, sizeof(str));
+-            ESP_LOGI(TAG, "PDP context: \"%s\"", str);
 +            esp_modem_at_csq_t signal = { .rssi = -1, .ber = -1 };
 +            esp_err_t csq_err = at_cmd_get_signal_quality(at_parser, &signal);
 +            ESP_LOGI(TAG, "Signal quality CSQ=%d,%d",
 +                     csq_err == ESP_OK ? signal.rssi : -1, csq_err == ESP_OK ? signal.ber : -1);
  
-             char str[128] = {0};
-             at_cmd_get_pdp_context(at_parser, str, sizeof(str));
-             ESP_LOGI(TAG, "PDP context: \"%s\"", str);
- 
              ESP_LOGI(TAG, "Check network registration...");
 -            esp_modem_at_cereg_t _cereg = {0};
 -            DTE_RETRY_OPERATION(at_cmd_get_network_reg_status(at_parser, &_cereg) == ESP_OK && _cereg.stat == 1, !esp_modem_dte_is_connected(dte_drv));
 -            ESP_GOTO_ON_FALSE(_cereg.stat == 1, 0, _ppp_abort, TAG, "Modem network registration not ready!");
-+            ready = DTE_RETRY_OPERATION(registered_on_network(at_parser), usb_changed());
++            bool home = false;
++            ready = DTE_RETRY_OPERATION(registered_on_network(at_parser, &home), usb_changed());
 +            ESP_GOTO_ON_FALSE(ready && !usb_changed(), ESP_FAIL, _ppp_radio_failure, TAG, "Modem network registration not ready!");
  
              ESP_LOGI(TAG, "Check PDP context...");
              ret = modem_board_configure_pdp_context(at_parser);
              ESP_GOTO_ON_ERROR(ret, _ppp_abort, TAG, "PDP context setup failed");
  
++            if (usb_changed()) goto _ppp_abort;
++            unsigned cid = g_modem_board->pdp.enable ? g_modem_board->pdp.cid :
++                p4_select_cid(at_parser, &apn, carrier, home, usb_changed);
++            if (usb_changed()) goto _ppp_abort;
++            ESP_LOGI(TAG, "PPP profile CID=%u APN=%s", cid,
++                     apn.using_spare ? p4_apn_name(p4_public_apn(carrier)) : "module");
 +            xEventGroupClearBits(g_modem_board->evt_hdl, MODEM_HAD_IP_BIT);
              ESP_LOGI(TAG, "PPP Dial up...");
-             ret = esp_modem_dte_dial_up(dte_drv);
+-            ret = esp_modem_dte_dial_up(dte_drv);
++            ret = esp_modem_dte_dial_up(dte_drv, cid);
 +            if (usb_changed() || !esp_modem_dte_is_connected(dte_drv)) goto _ppp_abort;
              if (ret == ESP_OK) {
                  ESP_GOTO_ON_ERROR(iot_eth_start(g_modem_board->eth_handle), _ppp_abort, TAG, "Failed to start PPP driver");
@@ -486,6 +568,10 @@
                  g_modem_board->modem_stage = STAGE_RUNNING;
                  goto _stage_succeed;
              }
++            if (ret == ESP_ERR_INVALID_RESPONSE) {
++                ESP_LOGW(TAG, "PPP dial rejected on CID=%u", cid);
++                p4_dial_failed(&apn);
++            }
 +_ppp_radio_failure:
 +            if (g_modem_board->modem_stage == STAGE_START_PPP && g_modem_board->is_ec20 &&
 +                esp_modem_dte_is_connected(dte_drv) && !usb_changed()) {
@@ -498,7 +584,8 @@
  _ppp_abort:
              g_modem_board->modem_stage = STAGE_ERROR;
              xEventGroupSetBits(g_modem_board->evt_hdl, MODEM_NEW_STAGE_BIT);
-@@ -279,9 +433,15 @@
+@@ -278,10 +492,16 @@
+         }
          case STAGE_RUNNING:
              ESP_LOGI(TAG, "Modem is running");
 +            if (!(xEventGroupGetBits(g_modem_board->evt_hdl) & MODEM_HAD_IP_BIT)) {
@@ -515,7 +602,7 @@
              break;
          default:
              assert(0); //no stage get in here
-@@ -370,6 +530,10 @@
+@@ -370,16 +590,23 @@
      };
      esp_netif_ppp_set_params(g_modem_board->ppp_netif, &ppp_config);
  
@@ -526,7 +613,11 @@
      usbh_modem_ppp_auto_connect(true); // enable auto connect by default
  
      /* Create Modem Daemon task */
-@@ -380,6 +544,9 @@
+     TaskHandle_t daemon_task_handle = NULL;
+-    xTaskCreate(_modem_daemon_task, "modem_daemon", 1024 * 3, NULL, 5, &daemon_task_handle);
++    xTaskCreate(_modem_daemon_task, "modem_daemon", 1024 * 4, NULL, 5, &daemon_task_handle);
+     ESP_GOTO_ON_FALSE(daemon_task_handle != NULL, ESP_ERR_NO_MEM, err, TAG, "Failed to create Modem Daemon Task");
+     xTaskNotifyGive(daemon_task_handle);
      return ESP_OK;
  
  err:
@@ -536,7 +627,7 @@
      if (g_modem_board->glue) {
          iot_eth_del_netif_glue(g_modem_board->glue);
      }
-@@ -406,12 +573,13 @@
+@@ -406,12 +633,13 @@
      if (g_modem_board->modem_stage == STAGE_RUNNING) {
          usbh_modem_ppp_stop();
      }
@@ -553,7 +644,7 @@
      vEventGroupDelete(g_modem_board->evt_hdl);
      modem_board_clear_pdp_context_config();
      free(g_modem_board);
-@@ -419,6 +587,30 @@
+@@ -419,6 +647,36 @@
      return ESP_OK;
  }
  
@@ -565,6 +656,12 @@
 +bool p4_modem_usb_connected(void)
 +{
 +    return g_modem_board && esp_modem_dte_is_connected(g_modem_board->dte_drv);
++}
++
++bool p4_modem_sim_pin_required(void)
++{
++    return p4_modem_usb_connected() && !usb_changed() &&
++           (xEventGroupGetBits(g_modem_board->evt_hdl) & MODEM_PIN_REQUIRED_BIT);
 +}
 +
 +bool p4_modem_request_redial(void)
