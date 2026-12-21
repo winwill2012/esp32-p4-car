@@ -81,15 +81,41 @@ bash check.sh --json
 
 ### 添加其他小车
 
-默认的「小车 1」使用原有的 DEVICE_KEY，现有固件可继续使用。为新车分别运行 `openssl rand -hex 32` 生成设备密钥，再在服务器的 `.env` 增加 P4_CARS 配置。把示例中的 key 换成实际生成的值，如需更多车辆，在数组中添加对应条目。
+使用本项目的 Linux Compose 部署时，可直接让有服务器访问权限的 AI 执行。**正式新增会短暂中断所有车辆的通讯，操作前请先停车并结束通讯。** 默认「小车 1」继续使用原来的 `DEVICE_KEY`，原有车辆无需重新烧录。
 
-```dotenv
-P4_CARS='[{"id":"car-2","name":"小车 2","key":"用新生成的64位十六进制密钥替换"}]'
+> 所有小车已停车。请在我的服务器新增一辆叫「越野车」的小车，验证配置生效，把新车的 config.local.h 安全下载到我的电脑，告诉我文件位置，不显示密钥。
+
+在服务器的部署目录运行 `bash add-car.sh`，按提示输入名称，留空自动编号。已有部署只需将 [add-car.sh](add-car.sh) 和 [add_car.py](add_car.py) 放在 `.env` 所在目录，使用原来的 Compose 项目设置。脚本依赖 Python 3.8+ 和 Docker Compose 插件，不需要额外安装 Python 第三方库。以下命令按需求选用。
+
+```sh
+# 查看已登记的车辆，或先预览要新增的车辆
+bash add-car.sh --list
+bash add-car.sh --name "越野车" --dry-run
+
+# 新增一辆，自动生成 ID
+bash add-car.sh --name "越野车"
+
+# 指定 ID 和名称
+bash add-car.sh --id truck --name "运输车"
+
+# 一次新增多辆，整批只应用一次
+bash add-car.sh --name "红车" --name "蓝车"
+bash add-car.sh --count 3
+
+# 重新导出指定车辆的已有密钥，不会更换密钥或重启服务
+bash add-car.sh --export car-2
 ```
 
-在每辆新车的 `firmware/src/config.local.h` 中填写同一个 `INTERCOM_HOST` 和各自的 `DEVICE_KEY`，按[板型和 ESP-IDF 版本](../firmware/README.md)编译烧录。运行 `docker compose up -d signaling` 应用配置，再从 Android 控制页选择「切换小车」。同一辆车同一时间只接受一个控制端。
+每辆车使用独立的 64 位十六进制随机密钥。成功后，安全下载脚本给出的 `setup-output/cars/<车辆ID>/config.local.h`。打开 [Windows 烧录工具](../flasher/README.md)，选择「完整烧录」，导入该车的文件并写入新开发板。默认车的 `setup-output/config.local.h` 只供第一辆车使用。小车上电后，在 Android 非全屏控制页右上角点「切换小车」。新车烧录前显示离线属于正常现象。
 
-脚本会从 Linux 默认路由读取 TURN 的本机网卡地址。多网卡或云网络使用其他地址时，第二个参数可指定 TURN 绑定的本机 IPv4，例如 `bash setup.sh 你的公网IPv4 10.0.1.5`。公网地址经云平台映射时，TURN 的监听和中继端口需要保持原端口号。
+- 可用 `--json` 获取脱敏报告。成功时 `cars` 包含 ID、名称以及可用的在线状态和导出路径。列表未显示在线状态时，说明本次只能核对磁盘配置。退出码 0 表示成功，非零表示失败。
+- 名称不能重复，最多 24 个 UTF-16 单元，常用汉字占 1 个单元。ID 最多 32 位，使用小写字母、数字、下划线和短横线，以字母或数字开头。`default` 由第一辆车使用。单批最多 100 辆。重复新增会停止。如需取回配置可用 `--export`，已有文件内容不一致时请先备份并移走。
+- 脚本核对正在运行的车辆，再备份 `.env`，向 `P4_CARS` 追加新车，只应用 `signaling`。应用后核对健康接口、完整车辆列表和设备密钥摘要。应用或导出失败时尝试恢复原配置，若恢复未确认，请查看错误提示中的 `.env.before-add-*` 备份和信令容器状态。
+- 备份和烧录配置包含明文密钥，权限为 600，请私下保管。密钥不在终端输出，不放入命令参数。新增不会自动修改手机或烧写开发板。
+
+### 网络和证书维护
+
+部署脚本 setup.sh 会从 Linux 默认路由读取 TURN 的本机网卡地址。多网卡或云网络使用其他地址时，第二个参数可指定 TURN 绑定的本机 IPv4，例如 `bash setup.sh 你的公网IPv4 10.0.1.5`。公网地址经云平台映射时，TURN 的监听和中继端口需要保持原端口号。
 
 证书签发失败时优先检查公网 IP、入站端口和端口占用。更换公网 IP 时，在 `.env` 中更新 `PUBLIC_IP`，重新运行脚本生成连接地址和固件配置，再更新 App 和固件。设备密钥和 TURN 密钥会保留。
 
