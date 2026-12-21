@@ -2,6 +2,17 @@
 
 把慧勤智远 ESP32-P4 开发板、USB 4G 模块和 OV5647 摄像头装到莽牛 MN99S RC 小车上。手机通过公网查看实时画面、双向对讲、控制转向和车灯。CB V3.2 还可以控制电调油门。
 
+## 成品下载
+
+| 下载 | 适用设备 | 第一次使用 |
+| --- | --- | --- |
+| [Windows 一键烧录工具 1.0.0（EXE）](https://github.com/winwill2012/esp32-p4-car/releases/download/v1.1.26/P4-Car-Flasher-Windows-x64-1.0.0.exe) | Windows x64，慧勤智远 ESP32-P4 CB V3.2 / V1.2（16 MB Flash） | 已内置固件，无需安装 ESP-IDF。导入自己服务器生成的 `config.local.h` 或填写服务器 IP 和设备密钥。[烧录步骤](flasher/README.md) |
+| [微联小车 1.1.26 正式版（APK）](https://github.com/winwill2012/esp32-p4-car/releases/download/v1.1.26/P4-Car-Android-1.1.26.apk) | Android 8.0 及以上 | 安装后在「设置 → 服务器地址」填写同一台服务器的公网 IPv4 或 HTTPS 地址。 |
+
+从 Android Studio 调试版切换到正式版时，两者签名不同。请先记下服务器地址和个人设置，再卸载调试版并安装正式版。卸载会清除应用数据。Windows 工具未做代码签名，两个文件的 SHA-256 校验值见[发布说明](https://github.com/winwill2012/esp32-p4-car/releases/tag/v1.1.26)。
+
+## 主要功能
+
 | 功能 | 当前实现 |
 | --- | --- |
 | 蜂窝联网 | 原生 USB 数据口接开发板的 USB-A Host。固件自动识别移远 EC20、合宙 Air724UG 或 Air780E，再通过 PPP 拨号 |
@@ -141,14 +152,16 @@ idf.py -B build-idf61-v32 -p COM18 monitor
 
 ### Android
 
-支持 Android 8.0 及以上版本。使用 JDK 17 和 Android SDK 35，在 Android Studio 打开 `android/`，也可运行项目自带的 Gradle Wrapper。在 Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。
+直接安装[成品 APK](#成品下载) 即可。打开「设置 → 服务器地址」，输入公网 IPv4 或粘贴服务器生成的 HTTPS 连接地址，点击「保存并连接」。首次使用对讲时授予录音权限。
+
+如需自行编译调试版，使用 JDK 17 和 Android SDK 35，在 Android Studio 打开 `android/`，也可运行项目自带的 Gradle Wrapper。在 Windows PowerShell 使用 `.\gradlew.bat :app:assembleDebug`。
 
 ```sh
 cd android
 ./gradlew :app:assembleDebug
 ```
 
-安装 `app/build/outputs/apk/debug/app-debug.apk`。打开「设置 → 服务器地址」，输入公网 IPv4 或粘贴服务器生成的 HTTPS 连接地址，点击「保存并连接」。首次使用对讲时授予录音权限。
+调试版输出到 `android/app/build/outputs/apk/debug/app-debug.apk`。
 
 | 操作 | 使用方式 |
 | --- | --- |
