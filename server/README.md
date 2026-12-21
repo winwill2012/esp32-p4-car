@@ -21,7 +21,7 @@ bash setup.sh 你的公网IPv4
 | 生成的文件 | 用途 |
 | --- | --- |
 | `setup-output/android-link.txt` | 在 Android App 的「设置」粘贴并保存。也可手动填写公网 IP |
-| `setup-output/config.local.h` | 复制到 `firmware/src/config.local.h`，按[板型和 ESP-IDF 版本](../firmware/README.md)编译烧录 |
+| `setup-output/config.local.h` | 默认小车的私有配置。安全下载后直接导入 [Windows 烧录工具](../flasher/README.md)，或复制到 `firmware/src/config.local.h` 后[自行编译](../firmware/README.md) |
 
 在 Android App「设置」中填写公网 IPv4 或粘贴生成的地址。默认固件先走 TURN 中继，可在 App 中选择仅直连。每辆小车同一时间允许一个控制会话。设备端用 `DEVICE_KEY` 鉴权，App 的观看会话没有用户级登录。请仅向有权限遥控车辆的网络或用户开放控制入口。开启环境探测后，同一入口也能发起会计费的分析请求。
 

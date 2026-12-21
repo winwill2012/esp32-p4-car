@@ -7,7 +7,6 @@
 #include "lwip/inet.h"
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
-#include "config.local.h"
 #include "intercom.h"
 #include "connection_voice.h"
 #include "p4_modem_recovery.h"
@@ -84,6 +83,7 @@ static probe_result_t probe_public_dns(void)
 
 static void cellular_health_task(void *arg)
 {
+    const char *server_host = arg;
     unsigned generation = 0, failures = 0, cooldown = 0;
     unsigned retry_delay = 2; // Units of 15 seconds.
     int last_server_probe = -1;
@@ -112,7 +112,7 @@ static void cellular_health_task(void *arg)
         }
         if (cooldown) continue;
         if (atomic_load(&link_up)) {
-            probe_result_t server = probe_tcp(INTERCOM_HOST);
+            probe_result_t server = probe_tcp(server_host);
             if ((int)server != last_server_probe) {
                 static const char *const results[] = {
                     [PROBE_UNKNOWN] = "inconclusive", [PROBE_FAILED] = "failed", [PROBE_OK] = "reachable",
@@ -141,8 +141,8 @@ static void cellular_health_task(void *arg)
     }
 }
 
-esp_err_t cellular_health_start(void)
+esp_err_t cellular_health_start(const char *server_host)
 {
-    return xTaskCreate(cellular_health_task, "cell_health", 4096, NULL, 4, NULL) == pdPASS
+    return xTaskCreate(cellular_health_task, "cell_health", 4096, (void *)server_host, 4, NULL) == pdPASS
            ? ESP_OK : ESP_ERR_NO_MEM;
 }

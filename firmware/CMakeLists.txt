@@ -15,6 +15,7 @@ else()
 endif()
 
 set(IDF_TARGET esp32p4)
+option(P4_GENERIC_FIRMWARE "Read server settings from the provisioned p4config partition instead of config.local.h" OFF)
 option(P4_TURN_FIRST "Try TURN first on cellular links, then fall back to all ICE candidates" ON)
 option(P4_USB_FULL_SPEED "Start the CB V3.2 cellular host at USB full speed (IDF 6.1)" OFF)
 set(P4_BOARD "v3.2" CACHE STRING "Waiken CB board revision")

@@ -96,6 +96,10 @@ RAW10 模式使用 GBRG Bayer 排列和 ESP32-P4 ISP 的 Bayer 降噪。曝光�
 
 ## 配置和构建
 
+持有 Windows 版「微联小车烧录工具」的用户可以直接使用[一键烧录](../flasher/README.md)。工具使用 `P4_GENERIC_FIRMWARE=ON` 编译的通用固件，启动时读取独立的只读 NVS 分区 `p4config`。该分区位于 `0x10000`，大小为 16 KiB，命名空间为 `p4car`，两个字符串键分别为 `host` 和 `device_key`。配置无效时不启动联网。由旧版迁移需先完整烧录。只读标记不能防止物理读取，请保管好开发板和 Flash 备份。
+
+以下是开发者的默认构建方式，`P4_GENERIC_FIRMWARE` 默认为 `OFF`。此时配置编入固件，板上的 `p4config` 不会覆盖它。请勿分发包含真实密钥的私有固件。
+
 使用公网 IP 的 Compose 部署时，直接把服务器生成的 `setup-output/config.local.h` 复制到固件的 `firmware/src/config.local.h`。手动部署时，可复制 [config.example.h](src/config.example.h) 为同目录的 `config.local.h` 并填写以下两项。
 
 | 配置 | 内容 |

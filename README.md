@@ -74,7 +74,7 @@ bash setup.sh PUBLIC_IP
 
 部署结束会自动运行[服务器自检](server/README.md#自动自检)。日后可直接让有服务器访问权限的 AI「检查小车服务器部署并给出结果」，无需手工收集日志或复制密钥。报告会区分服务故障和小车离线。本机通过后，还需从外网确认云安全组、实际图传和控制。公网入口统一使用 HTTPS 443，内部信令端口 18128 无需对外开放。
 
-部署脚本另生成两个文件。把 `server/setup-output/config.local.h` 复制到开发电脑的 `firmware/src/config.local.h`。把 `server/setup-output/android-link.txt` 中的 HTTPS 地址填到手机 App「设置」。服务器的 `.env` 和 Caddy 数据卷用于保留部署配置和证书。车端配置、按该配置编译的固件和板上 Flash 备份均含部署信息，应与服务器配置一起私下保管。
+部署脚本另生成两个文件。把 `server/setup-output/config.local.h` 安全下载到电脑，在烧录工具中导入。把 `server/setup-output/android-link.txt` 中的 HTTPS 地址填到手机 App「设置」。服务器的 `.env` 和 Caddy 数据卷用于保留部署配置和证书。车端配置、按该配置编译的私有固件和板上 Flash 备份均含部署信息，应与服务器配置一起私下保管。
 
 当前控制端可通过 HTTPS 入口直接建立观看控制会话，默认开放给能够访问该入口的客户端。实际使用时，通过自己的网络入口将访问范围限制在获准控制小车的用户。多车登记使用 `.env` 中的 `P4_CARS`，每辆车配置独立设备密钥。 [服务器配置说明](server/README.md)
 
@@ -94,6 +94,12 @@ docker compose logs --tail=60 signaling
 已有域名和 HTTPS 服务时，可以部署 Node.js 24 信令、Nginx 和 coturn。车端 `INTERCOM_HOST` 可配置为证书匹配的域名。Android 原生 App 仍需公网 IPv4 入口、匹配该 IPv4 的可信证书和对应的 `PUBLIC_ORIGIN`。 [域名部署与 Nginx 示例](server/README.md#现有域名部署)
 
 ## 2. 构建并烧录车端固件
+
+### Windows 一键烧录
+
+拿到「微联小车烧录工具」EXE 后可直接运行，无需安装 ESP-IDF、Python 或开发工具。支持本项目 16 MB Flash 的 CB V3.2 和 V1.2。停车并连接开发板的 COM 接口，选择串口和「完整烧录」，导入服务器生成的 `config.local.h` 或填写公网 IPv4、64 位设备密钥，点击「一键烧录」。等待校验通过后再断开 USB。后续可单独更换服务器配置或保留配置升级。[使用方法和打包说明](flasher/README.md)
+
+### 自行编译私有固件
 
 安装乐鑫 **ESP-IDF 6.1.0** 或 **5.5.5**、ESP32-P4 工具链和 Git。打开对应版本的 ESP-IDF 终端，用 `idf.py --version` 核对版本。工程已将目标设为 `esp32p4`，两套 SDK 使用独立的依赖锁定文件和板型配置。初次构建需要从组件仓库下载依赖和 Opus 1.5.2 源码。 [ESP-IDF 6.1 安装指南](https://docs.espressif.com/projects/esp-idf/zh_CN/v6.1/esp32p4/get-started/index.html)
 
@@ -171,6 +177,7 @@ Flash 日志可以在下一次接回电脑时读取。进入 `firmware/`，先�
 | 目录 | 内容 |
 | --- | --- |
 | [firmware/](firmware/) | 原生 ESP-IDF 工程、4G USB PPP、H.264 摄像头、双向音频、车端执行器和 Flash 诊断 |
+| [flasher/](flasher/) | Windows 一键烧录工具、通用固件打包和独立设备配置 |
 | [android/](android/) | 原生 Android 控制台、WebRTC 客户端、双摇杆、陀螺仪和环境探测 |
 | [server/](server/) | Node.js 信令、环境分析 API、Docker Compose、HTTPS/TURN 配置和自动自检 |
 | [docs/hardware/](docs/hardware/) | 灯光和电调接线资料 |

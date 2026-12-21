@@ -46,6 +46,6 @@ esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio
 bool rtc_video_ready(void);
 bool rtc_signaling_recent(void);
 void cellular_health_link(bool up);
-esp_err_t cellular_health_start(void);
+esp_err_t cellular_health_start(const char *server_host);
 void rtc_publish_audio(const uint8_t *data, size_t size, uint32_t pts);
 void rtc_publish_video(const uint8_t *data, size_t size, uint32_t pts);

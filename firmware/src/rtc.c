@@ -491,6 +491,8 @@ esp_err_t rtc_start(const char *uri, const char *headers, bool video, bool audio
     supports_steering = steering;
     supports_motor = motor;
     supports_lights = lights;
+    // IDF can print the entire upgrade request, including Authorization, on write errors.
+    esp_log_level_set("transport_ws", ESP_LOG_NONE);
     esp_log_level_set("AGENT", ESP_LOG_WARN);
     // Repeated packet reports must not stall the peer loop on a slow console.
     esp_log_level_set("PEER_DEF", ESP_LOG_WARN);
