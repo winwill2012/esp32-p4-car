@@ -1,6 +1,6 @@
 # 微联小车 Windows 烧录工具
 
-面向使用慧勤智远 ESP32-P4 CB V3.2 或 V1.2、16 MB Flash 的用户。拿到单文件 EXE 后直接在 Windows x64 上打开，电脑需要能识别开发板的 USB 串口。烧录无需联网，无需另装 ESP-IDF、Python、PlatformIO 或 esptool。仓库保留源码及构建说明，编译产物放在本地 `dist/`。
+面向使用慧勤智远 ESP32-P4 CB V3.2 或 V1.2、16 MB Flash 的用户。解压源码后，在 Windows x64 电脑上打开 [`downloads/`](../downloads/) 中的 EXE。电脑需要能识别开发板的 USB 串口。烧录无需联网，无需另装 ESP-IDF、Python、PlatformIO 或 esptool。自行打包的工具输出到本地 `dist/`。
 
 ## 第一次使用
 

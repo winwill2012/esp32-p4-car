@@ -1,1 +1,3 @@
 server/*.sh text eol=lf
+downloads/*.apk binary
+downloads/*.exe binary

@@ -4,6 +4,10 @@
 
 ## 成品下载
 
+**[下载完整源码 ZIP（含烧录工具和手机 App）](https://github.com/winwill2012/esp32-p4-car/archive/refs/heads/master.zip)**，也可以在仓库首页点击 **Code → Download ZIP**。解压后打开 [`downloads/`](downloads/) 文件夹，在 Windows 电脑上运行 `.exe`，将 `.apk` 传到安卓手机安装。两个文件都已打包好，无需自行编译。
+
+如果只需要其中一个文件，可单独下载。
+
 | 下载 | 适用设备 | 第一次使用 |
 | --- | --- | --- |
 | [Windows 一键烧录工具 1.0.0（EXE）](https://github.com/winwill2012/esp32-p4-car/releases/download/v1.1.26/P4-Car-Flasher-Windows-x64-1.0.0.exe) | Windows x64，慧勤智远 ESP32-P4 CB V3.2 / V1.2（16 MB Flash） | 已内置固件，无需安装 ESP-IDF。导入自己服务器生成的 `config.local.h` 或填写服务器 IP 和设备密钥。[烧录步骤](flasher/README.md) |
@@ -191,6 +195,7 @@ Flash 日志可以在下一次接回电脑时读取。进入 `firmware/`，先�
 
 | 目录 | 内容 |
 | --- | --- |
+| [downloads/](downloads/) | 源码压缩包内附的 Windows 一键烧录工具 EXE 和 Android 正式版 APK |
 | [firmware/](firmware/) | 原生 ESP-IDF 工程、4G USB PPP、H.264 摄像头、双向音频、车端执行器和 Flash 诊断 |
 | [flasher/](flasher/) | Windows 一键烧录工具、通用固件打包和独立设备配置 |
 | [android/](android/) | 原生 Android 控制台、WebRTC 客户端、双摇杆、陀螺仪和环境探测 |
