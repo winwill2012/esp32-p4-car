@@ -17,7 +17,6 @@ server/node_modules/
 .env
 .env.local
 *.local.env
-miniprogram/project.private.config.json
 .android-build/
 android/.gradle/
 android/.idea/

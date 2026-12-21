@@ -2,6 +2,9 @@
   "name": "esp32-p4-intercom",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
   "dependencies": {
     "ws": "8.23.0"
   }

@@ -15,7 +15,7 @@
 
 ```mermaid
 flowchart LR
-    Phone["微联小车 Android / 微信小程序 / H5"]
+    Phone["微联小车 Android App"]
     P4["ESP32-P4 小车<br/>USB 4G PPP"]
     HTTPS["Caddy<br/>HTTPS / WSS"]
     Signal["Node.js 信令与 API"]
@@ -53,11 +53,11 @@ flowchart LR
 
 ### 公网 IPv4 和 Docker Compose
 
-准备一台具备固定公网 IPv4 的 Linux 云服务器，安装 Docker Engine 和 Compose 插件。若云主机通过 NAT 获得公网地址，公网到云主机的 TURN 端口需要保持一致。在安全组及系统防火墙放行以下入站端口。 [Docker Compose 安装文档](https://docs.docker.com/compose/install/linux/)
+准备一台具备固定公网 IPv4 的 Linux 云服务器，安装 Docker Engine、Compose 插件和 Python 3.8 或更高版本。若云主机通过 NAT 获得公网地址，公网到云主机的 TURN 端口需要保持一致。在安全组及系统防火墙放行以下入站端口。 [Docker Compose 安装文档](https://docs.docker.com/compose/install/linux/)
 
 | 公网入站端口 | 用途 |
 | --- | --- |
-| TCP 80、443 | Caddy 的证书签发与续期入口、HTTPS 控制页与 WSS |
+| TCP 80、443 | Caddy 证书签发与续期、HTTPS 接口与 WSS 信令 |
 | UDP 3478、TCP 3478 | STUN 与 TURN 监听，TCP 可作为手机端的备用连接 |
 | UDP 49180–49219 | coturn 的媒体中继端口 |
 
@@ -68,18 +68,11 @@ git clone REPOSITORY_URL esp32-p4-webrtc
 cd esp32-p4-webrtc/server
 docker compose version
 bash setup.sh PUBLIC_IP
-docker compose ps
 ```
 
 脚本生成 `DEVICE_KEY`、`TURN_SECRET` 及本机部署配置，启动 `signaling`、`https`、`turn`。如果默认路由无法识别 TURN 的内网地址，执行 `bash setup.sh PUBLIC_IP TURN_LOCAL_IP`，第二个参数填写绑定 TURN 的本机 IPv4。Caddy 会为公网 IP 申请短期 HTTPS 证书并自动续签。
 
-```sh
-docker compose logs --tail=80 https
-curl -fsS https://PUBLIC_IP/healthz
-curl -fsS https://PUBLIC_IP/p4-intercom/rtc/cars
-```
-
-`/healthz` 返回 `ok`，车辆接口返回列表。小车完成烧录并连上信令后，列表中的 `online` 才变为 `true`。手机浏览器的 H5 入口为 `https://PUBLIC_IP/p4-intercom/rtc/`。内部 Node.js 端口 18128 已由 Caddy 代理，公网入口统一使用 HTTPS 443。
+部署结束会自动运行[服务器自检](server/README.md#自动自检)。日后可直接让有服务器访问权限的 AI「检查小车服务器部署并给出结果」，无需手工收集日志或复制密钥。报告会区分服务故障和小车离线。本机通过后，还需从外网确认云安全组、实际图传和控制。公网入口统一使用 HTTPS 443，内部信令端口 18128 无需对外开放。
 
 部署脚本另生成两个文件。把 `server/setup-output/config.local.h` 复制到开发电脑的 `firmware/src/config.local.h`。把 `server/setup-output/android-link.txt` 中的 HTTPS 地址填到手机 App「设置」。服务器的 `.env` 和 Caddy 数据卷用于保留部署配置和证书。车端配置、按该配置编译的固件和板上 Flash 备份均含部署信息，应与服务器配置一起私下保管。
 
@@ -98,7 +91,7 @@ docker compose logs --tail=60 signaling
 
 ### 使用自有域名
 
-已有域名和 HTTPS 服务时，可以部署 Node.js 24 信令、Nginx 和 coturn。车端 `INTERCOM_HOST` 配置为证书匹配的域名，浏览器使用 `https://CONTROL_HOST/p4-intercom/rtc/`，通过 `/p4-intercom/rtc/cars` 核对信令状态。Android 原生 App 的服务器输入使用公网 IPv4，搭配系统信任且匹配该 IPv4 的证书。 [域名部署与 Nginx 示例](server/README.md#现有域名部署)
+已有域名和 HTTPS 服务时，可以部署 Node.js 24 信令、Nginx 和 coturn。车端 `INTERCOM_HOST` 可配置为证书匹配的域名。Android 原生 App 仍需公网 IPv4 入口、匹配该 IPv4 的可信证书和对应的 `PUBLIC_ORIGIN`。 [域名部署与 Nginx 示例](server/README.md#现有域名部署)
 
 ## 2. 构建并烧录车端固件
 
@@ -161,21 +154,13 @@ cd android
 
 详细操作见 [Android 客户端说明](android/README.md)。
 
-### H5 和微信小程序
-
-手机浏览器打开 `https://PUBLIC_IP/p4-intercom/rtc/`。首次连接默认小车，可在顶部切换车辆。每辆车同一时间只能有一个控制端，换客户端前先点「结束通讯」。
-
-微信小程序在「设置」中选择双摇杆、陀螺仪、仅直连和双画面录制，控制页提供灯光、对讲、画面设置、环境探测和求助。画面停滞或小车离线会禁用驾驶控件。录制由网页在本机合成，内部声音只包含控制页播放的小车音频。导出、相机和运动传感器的支持取决于微信内核及设备权限。
-
-**升级时需同步更新服务器和小程序。** 控制页来自服务器上的 `web-view` 网页。准备自己的小程序 AppID，在微信公众平台验证 HTTPS 业务域名后，在小程序「设置」粘贴 `https://CONTROL_HOST/p4-intercom/rtc/`。已有 Android 公网 IP 部署可保留现有地址，按[服务器说明](server/README.md#微信小程序与公网-ip-共用服务器)增配域名。详见[小程序导入和测试](miniprogram/README.md)。
-
 ## 常见问题
 
 | 现象 | 排查顺序 |
 | --- | --- |
-| 页面打不开，或 App 提示连接失败 | 检查防火墙 TCP 80、443，确认 `docker compose ps` 中的状态，读 `https` 日志检查证书，再请求 `/p4-intercom/rtc/cars` |
+| App 提示连接失败 | 让 AI 运行服务器自检，查看证书、信令路由、车辆接口和 TURN 结果，再核对云安全组 |
 | 车辆一直离线 | 检查实际烧录的板型、`INTERCOM_HOST` 和 `DEVICE_KEY`。从串口确认 USB 枚举、SIM 注册、PPP 获得 IP、系统校时和 WSS 连接 |
-| 车辆在线但没有画面 | 先退出其他手机或 H5 的观看会话。确认摄像头、ICE 配置及 TURN 的 3478 和 UDP 中继范围。可切到标清检查蜂窝带宽 |
+| 车辆在线但没有画面 | 先退出其他手机的观看会话。确认摄像头、ICE 配置及 TURN 的 3478 和 UDP 中继范围。可切到标清检查蜂窝带宽 |
 | 电池供电时反复断线 | 比对电脑供电和电池供电，查看 4G 模块的供电压降。复现后用 Flash 日志区分 P4 复位、USB 断开、PPP 重拨与信令重连 |
 | 环境探测提示不可用 | 先确认 App 正在收到画面，再检查服务端的 `DEEPSEEK_API_KEY`、到 DeepSeek 的出站连接和 `signaling` 日志 |
 
@@ -187,6 +172,5 @@ Flash 日志可以在下一次接回电脑时读取。进入 `firmware/`，先�
 | --- | --- |
 | [firmware/](firmware/) | 原生 ESP-IDF 工程、4G USB PPP、H.264 摄像头、双向音频、车端执行器和 Flash 诊断 |
 | [android/](android/) | 原生 Android 控制台、WebRTC 客户端、双摇杆、陀螺仪和环境探测 |
-| [server/](server/) | Node.js 信令、环境分析 API、H5 页面、Docker Compose 和 HTTPS/TURN 配置 |
-| [miniprogram/](miniprogram/) | 微信小程序 WebView 入口 |
+| [server/](server/) | Node.js 信令、环境分析 API、Docker Compose、HTTPS/TURN 配置和自动自检 |
 | [docs/hardware/](docs/hardware/) | 灯光和电调接线资料 |

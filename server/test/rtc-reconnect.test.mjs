@@ -58,10 +58,11 @@ async function fixture(t) {
     };
   }
   return {
-    viewer(token, car = 'default') {
+    httpBase: 'http://' + base,
+    viewer(token, car = 'default', clientOrigin = origin) {
       const headers = { 'User-Agent': 'okhttp/test' };
       if (token !== undefined) headers['X-P4-Resume'] = token;
-      return client(new WebSocket('ws://' + base + 'browser?car=' + car, 'p4-v1', { origin, headers }));
+      return client(new WebSocket('ws://' + base + 'browser?car=' + car, 'p4-v1', { origin: clientOrigin, headers }));
     },
     async device(car = 'default') {
       const ws = new WebSocket('ws://' + base + 'device', { headers: { Authorization: 'Bearer ' + keys[car] } });
@@ -75,6 +76,49 @@ async function fixture(t) {
     },
   };
 }
+
+test('HTTP serves the native APIs without pages, redirects or static files', timeout, async t => {
+  const { httpBase } = await fixture(t);
+  for (const path of ['/', '/p4-intercom', '/p4-intercom/', './', 'rtc.js', 'style.css', 'wl_car.png']) {
+    const response = await fetch(new URL(path, httpBase), { redirect: 'manual' });
+    assert.equal(response.status, 404, path);
+  }
+  const health = await fetch(new URL('/healthz', httpBase));
+  assert.equal(health.status, 200);
+  assert.equal(await health.text(), 'ok\n');
+  const cars = await fetch(httpBase + 'cars');
+  assert.deepEqual(await cars.json(), { cars: [
+    { id: 'default', name: '小车 1', online: false },
+    { id: 'second', name: 'Test 2', online: false },
+  ] });
+  // The isolated fixture has no API key. This must never call a paid service.
+  const environment = await fetch(httpBase + 'environment', { method: 'POST' });
+  assert.equal(environment.status, 503);
+  assert.ok((await environment.json()).error);
+});
+
+test('only the configured app origin can start a relay session and forward controls', timeout, async t => {
+  const { device, viewer } = await fixture(t);
+  const car = await device();
+  const rejected = viewer(key(), 'default', 'https://other.example.test');
+  assert.match((await rejected.next()).error, /403/);
+  const app = viewer(key());
+  const { type, id, iceServers } = await app.next();
+  assert.equal(type, 'ready');
+  assert.equal(app.ws.protocol, 'p4-v1');
+  assert.deepEqual(iceServers[0].urls, [
+    'turn:127.0.0.1:3478?transport=udp', 'turn:127.0.0.1:3478?transport=tcp',
+  ]);
+  app.send('start', id, { quality: 'sd' });
+  const [start, turn, username, credential, quality] = (await car.next()).split('\n');
+  assert.deepEqual([start, turn, quality], ['start ' + id, 'turn:127.0.0.1:3478', 'sd']);
+  assert.ok(username && credential && iceServers[0].username && iceServers[0].credential);
+  assert.notEqual(username, iceServers[0].username);
+  car.ws.send('lights-ready ' + id);
+  assert.deepEqual(await app.next(), { type: 'lights-ready', id });
+  app.send('headlight', id, { on: true });
+  assert.equal(await car.next(), 'headlight ' + id + '\n1');
+});
 
 async function start(viewer, device, answer = true) {
   const ready = await viewer.next();

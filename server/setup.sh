@@ -40,6 +40,7 @@ random_key() {
 [[ $# -ge 1 && $# -le 2 ]] || usage
 public_ip=$1
 public_ipv4 "$public_ip" || { printf '请输入可公网访问的 IPv4。\n' >&2; exit 2; }
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null || { printf '部署自检需要 Python 3.8 或以上版本。\n' >&2; exit 2; }
 docker compose version >/dev/null || { printf '请先安装 Docker Engine 和 Docker Compose 插件。\n' >&2; exit 1; }
 if command -v flock >/dev/null; then
     exec 9>.setup.lock
@@ -56,7 +57,6 @@ if [[ -f .env ]]; then
     turn_secret=$(read_setting TURN_SECRET)
     cars=$(read_setting P4_CARS)
     deepseek_api_key=$(read_setting DEEPSEEK_API_KEY)
-    webview_origin=$(read_setting WEBVIEW_ORIGIN)
 else
     turn_local_ip=${2:-}
     if [[ -z $turn_local_ip ]] && command -v ip >/dev/null; then
@@ -82,18 +82,20 @@ fi
 if [[ -n ${deepseek_api_key:-} ]]; then
     printf 'DEEPSEEK_API_KEY=%s\n' "$deepseek_api_key" >> "$env_tmp"
 fi
-if [[ -n ${webview_origin:-} ]]; then
-    printf 'WEBVIEW_ORIGIN=%s\n' "$webview_origin" >> "$env_tmp"
-fi
 mv -f -- "$env_tmp" .env
 
 mkdir -p -m 700 setup-output
 chmod 700 setup-output
 printf '#pragma once\n#define INTERCOM_HOST "%s"\n#define DEVICE_KEY "%s"\n' \
     "$public_ip" "$device_key" > setup-output/config.local.h
-printf 'https://%s/p4-intercom/rtc/\n' "$public_ip" > setup-output/android-link.txt
+printf 'https://%s\n' "$public_ip" > setup-output/android-link.txt
 
-docker compose up -d --build
+if ! docker compose up -d --build; then
+    printf '部署命令失败，以下检查反映当前运行状态。\n' >&2
+    bash check.sh || true
+    exit 1
+fi
 printf '\n固件配置：%s/setup-output/config.local.h\n' "$PWD"
 printf 'Android 连接地址：%s/setup-output/android-link.txt\n' "$PWD"
-printf '服务地址：https://%s\n证书签发进度：docker compose logs -f https\n' "$public_ip"
+printf '正在等待服务就绪和证书签发，随后自动检查部署。\n'
+exec bash check.sh --wait 90

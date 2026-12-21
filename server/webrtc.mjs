@@ -1,5 +1,4 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { analyzeEnvironment } from './environment.mjs';
@@ -13,18 +12,6 @@ const keyPattern = /^[a-f0-9]{64}$/;
 const carIdPattern = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 if (![DEVICE_KEY, TURN_SECRET].every(key => keyPattern.test(key ?? '')) ||
     !PUBLIC_ORIGIN || !TURN_HOST) throw new Error('Missing WebRTC service configuration');
-
-// A mini program uses a verified HTTPS domain. Android can keep using its IP
-// endpoint. Only the two explicitly configured origins may open viewer sockets.
-const viewerOrigins = new Set([PUBLIC_ORIGIN]);
-if (process.env.WEBVIEW_ORIGIN) {
-  const extra = new URL(process.env.WEBVIEW_ORIGIN);
-  if (extra.protocol !== 'https:' || extra.origin !== process.env.WEBVIEW_ORIGIN) {
-    throw new Error('WEBVIEW_ORIGIN must be a canonical HTTPS origin without a path');
-  }
-  viewerOrigins.add(extra.origin);
-}
-const socketSources = [...viewerOrigins].map(origin => origin.replace(/^http/, 'ws')).join(' ');
 
 const cars = new Map([['default', { id: 'default', name: '小车 1', key: DEVICE_KEY }]]);
 let extraCars;
@@ -44,20 +31,6 @@ for (const entry of extraCars) {
 }
 for (const car of cars.values()) car.waiting = new Set();
 
-const assetList = [
-  ['', './web/rtc-index.html', 'text/html; charset=utf-8'],
-  ['rtc.js', './web/rtc.js', 'text/javascript; charset=utf-8'],
-  ...['rtc-features.js', 'rtc-tilt.js', 'rtc-recording.js', 'rtc-echo.js'].map(file =>
-    [file, './web/' + file, 'text/javascript; charset=utf-8']),
-  ['rtc-ui.css', './web/rtc-ui.css', 'text/css; charset=utf-8'],
-  ['rtc-dialog.css', './web/rtc-dialog.css', 'text/css; charset=utf-8'],
-  ['wl_car.png', './web/wl_car.png', 'image/png'],
-  ['style.css', './web/style.css', 'text/css; charset=utf-8'],
-];
-const assets = new Map(assetList.map(([route, file, type]) => [
-  base + route, [readFileSync(new URL(file, import.meta.url)), type],
-]));
-
 const server = createServer((request, response) => {
   if (request.method === 'GET' && request.url === '/healthz') {
     return response.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' }).end('ok\n');
@@ -73,20 +46,7 @@ const server = createServer((request, response) => {
   if (request.method === 'POST' && request.url === base + 'environment') {
     return void analyzeEnvironment(request, response);
   }
-  const asset = assets.get(request.url);
-  if (!asset || !['GET', 'HEAD'].includes(request.method)) return response.writeHead(404).end();
-  const [body, type] = asset;
-  response.writeHead(200, {
-    'Content-Type': type,
-    'Content-Length': body.length,
-    'Cache-Control': type === 'image/png' ? 'public, max-age=604800' : 'no-store',
-    'Content-Security-Policy': "default-src 'self'; connect-src 'self' " +
-      socketSources +
-      "; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-    'Permissions-Policy': 'microphone=(self), camera=(self), accelerometer=(self), gyroscope=(self)',
-    'Referrer-Policy': 'no-referrer',
-    'X-Content-Type-Options': 'nosniff',
-  }).end(request.method === 'HEAD' ? undefined : body);
+  response.writeHead(404).end();
 });
 
 const wss = new WebSocketServer({
@@ -115,9 +75,7 @@ function identifyViewer(ws, request) {
   if (typeof token === 'string' && keyPattern.test(token)) {
     ws.resumeHash = createHash('sha256').update(token).digest();
   }
-  const agent = request.headers['user-agent'] || '';
-  ws.clientKind = ws.resumeHash ? 'app' : /okhttp/i.test(agent) ? 'legacy-app'
-    : /MicroMessenger/i.test(agent) ? 'wechat' : /Mozilla/i.test(agent) ? 'web' : 'other';
+  ws.clientKind = ws.resumeHash ? 'app' : 'legacy';
 }
 
 function sameInstallation(previous, next) {
@@ -184,7 +142,7 @@ function reportAvailability(car) {
       stunServers: [{ urls: 'stun:' + TURN_HOST + ':3478' }],
       iceServers: [{
         urls: [`turn:${TURN_HOST}:3478?transport=udp`, `turn:${TURN_HOST}:3478?transport=tcp`],
-        ...credentials(id, 'browser'),
+        ...credentials(id, 'app'),
       }],
     }));
   }
@@ -280,6 +238,7 @@ server.on('upgrade', (request, socket, head) => {
   let target;
   try { target = new URL(request.url, 'http://localhost'); }
   catch { return socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); }
+  // The shipped Android app uses this endpoint name for its p4-v1 socket.
   if (!isDevice && target.pathname !== base + 'browser') {
     return socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
   }
@@ -288,7 +247,7 @@ server.on('upgrade', (request, socket, head) => {
   if (isDevice) {
     const token = request.headers.authorization?.replace(/^Bearer /, '');
     car = [...cars.values()].find(entry => authorized(token, entry.key));
-  } else if (viewerOrigins.has(request.headers.origin) && protocols[0] === 'p4-v1') {
+  } else if (request.headers.origin === PUBLIC_ORIGIN && protocols[0] === 'p4-v1') {
     car = cars.get(target.searchParams.get('car') ?? 'default');
   }
   if (!car) return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
